@@ -1,0 +1,140 @@
+version: 2
+
+# kafko-rs: Rust reimplementation of kafko. Ships side by side with the Go
+# version, so every name (binary, archives, packages, formula, images) is
+# "kafko-rs".
+#
+# Runs on macOS (see .github/workflows/release.yaml): darwin targets link
+# Apple frameworks and need the SDK; linux/windows are cross-built with
+# cargo-zigbuild. Container images are built by a separate Linux job from the
+# released linux binaries.
+#
+# Local dry run:  goreleaser release --snapshot --clean
+
+project_name: kafko-rs
+
+builds:
+  - id: kafko-rs
+    builder: rust
+    binary: kafko-rs
+    command: zigbuild
+    flags:
+      - --release
+      - --locked
+    env:
+      - KAFKO_VERSION={{ .Version }}
+      - KAFKO_COMMIT={{ .ShortCommit }}
+      - KAFKO_BUILD_DATE={{ .Date }}
+    targets:
+      - x86_64-unknown-linux-musl
+      - aarch64-unknown-linux-musl
+      - x86_64-apple-darwin
+      - aarch64-apple-darwin
+      - x86_64-pc-windows-gnu
+      - aarch64-pc-windows-gnullvm
+
+upx:
+  # Linux only: compressed Windows binaries trip antivirus heuristics.
+  - enabled: true
+    ids: [kafko-rs]
+    goos: [linux]
+    goarch: [amd64, arm64]
+    compress: best
+    lzma: true
+
+archives:
+  - id: default
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
+      - examples/config.toml
+
+nfpms:
+  - id: kafko-rs
+    package_name: kafko-rs
+    ids: [kafko-rs]
+    vendor: Dario Alves Junior
+    homepage: https://github.com/darioajr/kafko-rs
+    maintainer: Dario Alves Junior <darioajr@gmail.com>
+    description: Modern Kafka CLI (Rust reimplementation of kafko)
+    license: MIT
+    formats:
+      - deb
+      - rpm
+      - apk
+      - archlinux
+    bindir: /usr/bin
+    section: utils
+    priority: optional
+    contents:
+      - src: ./LICENSE
+        dst: /usr/share/doc/kafko-rs/LICENSE
+      - src: ./README.md
+        dst: /usr/share/doc/kafko-rs/README.md
+      - src: ./examples/config.toml
+        dst: /usr/share/doc/kafko-rs/examples/config.toml
+    rpm:
+      group: Applications/System
+    deb:
+      lintian_overrides:
+        - statically-linked-binary
+        - changelog-file-missing-in-deb-package
+
+brews:
+  - name: kafko-rs
+    ids: [default]
+    repository:
+      owner: darioajr
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Formula
+    homepage: https://github.com/darioajr/kafko-rs
+    description: Modern Kafka CLI in Rust — speak Kafka from your terminal
+    license: MIT
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com
+    commit_msg_template: "brew formula update for {{ .ProjectName }} {{ .Tag }}"
+    test: |
+      system "#{bin}/kafko-rs", "version"
+    install: |
+      bin.install "kafko-rs"
+
+checksum:
+  name_template: "checksums.txt"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+  groups:
+    - title: Features
+      regexp: "^.*feat[(\\w)]*:+.*$"
+      order: 0
+    - title: Bug fixes
+      regexp: "^.*fix[(\\w)]*:+.*$"
+      order: 1
+    - title: Other
+      order: 999
+
+release:
+  github:
+    owner: darioajr
+    name: kafko-rs
+  draft: false
+  prerelease: auto

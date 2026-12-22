@@ -1,0 +1,437 @@
+//! Fetch-based consumer: partition discovery or pinning, group membership,
+//! offset resolution and concurrent per-leader fetches.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use futures::future::join_all;
+use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
+use kafka_protocol::messages::{
+    BrokerId, FetchRequest, FetchResponse, ListOffsetsRequest, ListOffsetsResponse, TopicName,
+};
+use kafka_protocol::protocol::StrBytes;
+
+use super::client::{Client, Target};
+use super::conn::error_text;
+use super::group::{GroupMember, TopicPartitionKey};
+use super::records::{Record, decode_partition};
+use super::{ClientOptions, Event};
+
+const FETCH_MAX_WAIT_MS: i32 = 500;
+const FETCH_MAX_BYTES: i32 = 50 * 1024 * 1024;
+const PARTITION_MAX_BYTES: i32 = 1024 * 1024;
+const METADATA_REFRESH: Duration = Duration::from_secs(30);
+const MISSING_TOPIC_RETRY: Duration = Duration::from_secs(1);
+const ERROR_BACKOFF: Duration = Duration::from_millis(500);
+
+const EARLIEST: i64 = -2;
+const LATEST: i64 = -1;
+
+// Partition-level fetch errors that mean "refresh metadata and retry".
+const OFFSET_OUT_OF_RANGE: i16 = 1;
+const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+const LEADER_NOT_AVAILABLE: i16 = 5;
+const NOT_LEADER_OR_FOLLOWER: i16 = 6;
+const REPLICA_NOT_AVAILABLE: i16 = 9;
+const KAFKA_STORAGE_ERROR: i16 = 56;
+const FENCED_LEADER_EPOCH: i16 = 74;
+const UNKNOWN_LEADER_EPOCH: i16 = 75;
+const OFFSET_NOT_AVAILABLE: i16 = 78;
+
+/// How the consumer picks its partitions and starting offsets.
+///
+/// * `partition` set: pins to that partition of the first topic, starting at
+///   `offset` when given, otherwise at the reset position. No group is used.
+/// * otherwise: every partition of every topic (or the group's share of them
+///   when `group` is set), starting at the committed offset or the reset
+///   position.
+#[derive(Debug, Clone, Default)]
+pub struct ConsumeOptions {
+    pub topics: Vec<String>,
+    pub group: Option<String>,
+    pub from_beginning: bool,
+    pub partition: Option<i32>,
+    pub offset: Option<i64>,
+}
+
+pub struct Consumer {
+    client: Arc<Client>,
+    opts: ConsumeOptions,
+    reset: i64,
+    group: Option<GroupMember>,
+    /// Assigned partitions and their next fetch offset (None = to resolve).
+    positions: BTreeMap<TopicPartitionKey, Option<i64>>,
+    leaders: HashMap<TopicPartitionKey, i32>,
+    last_metadata: Option<Instant>,
+    metadata_stale: bool,
+    warned_missing: BTreeSet<String>,
+}
+
+impl Consumer {
+    /// Builds the consumer and checks that the cluster is reachable.
+    pub async fn connect(client_opts: &ClientOptions, opts: ConsumeOptions) -> Result<Self> {
+        if opts.topics.is_empty() {
+            bail!("no topics specified");
+        }
+        if opts.offset.is_some() && opts.partition.is_none() {
+            bail!("--offset requires --partition");
+        }
+        let client = Arc::new(Client::new(client_opts)?);
+        let md = client.metadata(Some(&opts.topics)).await?;
+        if let Some(p) = opts.partition {
+            let topic = &opts.topics[0];
+            if let Some(t) = md.topics.get(topic).filter(|t| t.error_code == 0)
+                && !t.partitions.contains_key(&p)
+            {
+                bail!("partition {p} does not exist in topic {topic:?}");
+            }
+        }
+
+        // Explicit offsets reset to the start when out of range (franz-go's
+        // default); otherwise --from-beginning picks the reset position.
+        let reset = if opts.from_beginning || opts.offset.is_some() {
+            EARLIEST
+        } else {
+            LATEST
+        };
+        let group = match (&opts.group, opts.partition) {
+            (Some(g), None) if !g.is_empty() => Some(GroupMember::new(g, &opts.topics)),
+            _ => None,
+        };
+        let mut positions = BTreeMap::new();
+        if let Some(p) = opts.partition {
+            positions.insert((opts.topics[0].clone(), p), opts.offset);
+        }
+        Ok(Consumer {
+            client,
+            opts,
+            reset,
+            group,
+            positions,
+            leaders: HashMap::new(),
+            last_metadata: None,
+            metadata_stale: true,
+            warned_missing: BTreeSet::new(),
+        })
+    }
+
+    /// Runs one poll cycle and returns records and non-fatal errors.
+    /// Never returns an empty vector without having waited a little.
+    pub async fn poll(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        if let Err(e) = self.prepare(&mut events).await {
+            events.push(Event::Error(e));
+            tokio::time::sleep(ERROR_BACKOFF).await;
+            return events;
+        }
+
+        // Group partitions with a known position by leader.
+        let mut by_leader: BTreeMap<i32, Vec<(TopicPartitionKey, i64)>> = BTreeMap::new();
+        for (tp, pos) in &self.positions {
+            if let (Some(pos), Some(&leader)) = (pos, self.leaders.get(tp))
+                && leader >= 0
+            {
+                by_leader
+                    .entry(leader)
+                    .or_default()
+                    .push((tp.clone(), *pos));
+            }
+        }
+        if by_leader.is_empty() {
+            tokio::time::sleep(MISSING_TOPIC_RETRY).await;
+            self.metadata_stale = true;
+            return events;
+        }
+
+        let client = &self.client;
+        let results = join_all(by_leader.into_iter().map(|(leader, parts)| async move {
+            let resp = fetch(client, leader, &parts).await;
+            (leader, parts, resp)
+        }))
+        .await;
+
+        let mut had_error = false;
+        for (leader, parts, resp) in results {
+            match resp {
+                Ok(resp) => self.handle_fetch(resp, &parts, &mut events),
+                Err(e) => {
+                    had_error = true;
+                    self.metadata_stale = true;
+                    events.push(Event::Error(
+                        e.context(format!("fetch from broker {leader}")),
+                    ));
+                }
+            }
+        }
+        if had_error {
+            tokio::time::sleep(ERROR_BACKOFF).await;
+        }
+        events
+    }
+
+    /// Group membership, partition discovery, leader lookup and offset
+    /// resolution, as needed.
+    async fn prepare(&mut self, events: &mut Vec<Event>) -> Result<()> {
+        if let Some(group) = self.group.as_mut()
+            && group.heartbeat_if_due(&self.client).await?
+        {
+            let assigned = group.join(&self.client).await?;
+            let fresh: Vec<TopicPartitionKey> = assigned
+                .iter()
+                .filter(|tp| !self.positions.contains_key(*tp))
+                .cloned()
+                .collect();
+            let committed = if fresh.is_empty() {
+                HashMap::new()
+            } else {
+                group.committed_offsets(&self.client, &fresh).await?
+            };
+            let keep: BTreeSet<&TopicPartitionKey> = assigned.iter().collect();
+            self.positions.retain(|tp, _| keep.contains(tp));
+            for tp in fresh {
+                let off = committed.get(&tp).copied().filter(|o| *o >= 0);
+                self.positions.insert(tp, off);
+            }
+            self.metadata_stale = true;
+        }
+
+        let refresh_due = self
+            .last_metadata
+            .is_none_or(|t| t.elapsed() >= METADATA_REFRESH);
+        if self.metadata_stale || refresh_due {
+            self.refresh_metadata(events).await?;
+        }
+
+        let unresolved: Vec<TopicPartitionKey> = self
+            .positions
+            .iter()
+            .filter(|(tp, p)| p.is_none() && self.leaders.get(*tp).is_some_and(|l| *l >= 0))
+            .map(|(tp, _)| tp.clone())
+            .collect();
+        if !unresolved.is_empty() {
+            self.resolve_offsets(&unresolved).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_metadata(&mut self, events: &mut Vec<Event>) -> Result<()> {
+        let md = self.client.metadata(Some(&self.opts.topics)).await?;
+        self.last_metadata = Some(Instant::now());
+        self.metadata_stale = false;
+        self.leaders.clear();
+
+        let discover = self.group.is_none() && self.opts.partition.is_none();
+        for topic in &self.opts.topics {
+            let meta = md.topics.get(topic).filter(|t| t.error_code == 0);
+            let Some(meta) = meta else {
+                if self.warned_missing.insert(topic.clone()) {
+                    let code = md
+                        .topics
+                        .get(topic)
+                        .map_or(UNKNOWN_TOPIC_OR_PARTITION, |t| t.error_code);
+                    events.push(Event::Error(anyhow!(
+                        "topic {topic:?} unavailable ({}); waiting for it",
+                        error_text(code)
+                    )));
+                }
+                continue;
+            };
+            self.warned_missing.remove(topic);
+            for (p, pm) in &meta.partitions {
+                let tp = (topic.clone(), *p);
+                self.leaders.insert(tp.clone(), pm.leader);
+                if discover {
+                    self.positions.entry(tp).or_insert(None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the reset position (earliest/latest) via ListOffsets.
+    async fn resolve_offsets(&mut self, parts: &[TopicPartitionKey]) -> Result<()> {
+        let mut by_leader: BTreeMap<i32, Vec<&TopicPartitionKey>> = BTreeMap::new();
+        for tp in parts {
+            if let Some(&l) = self.leaders.get(tp) {
+                by_leader.entry(l).or_default().push(tp);
+            }
+        }
+        let reset = self.reset;
+        for (leader, tps) in by_leader {
+            let mut topics: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+            for (t, p) in &tps {
+                topics.entry(t.as_str()).or_default().push(*p);
+            }
+            let resp: ListOffsetsResponse = self
+                .client
+                .call(Target::Node(leader), |_| {
+                    Ok(ListOffsetsRequest::default()
+                        .with_replica_id(BrokerId(-1))
+                        .with_topics(
+                            topics
+                                .iter()
+                                .map(|(t, ps)| {
+                                    ListOffsetsTopic::default()
+                                        .with_name(TopicName(StrBytes::from_string(t.to_string())))
+                                        .with_partitions(
+                                            ps.iter()
+                                                .map(|p| {
+                                                    ListOffsetsPartition::default()
+                                                        .with_partition_index(*p)
+                                                        .with_timestamp(reset)
+                                                })
+                                                .collect(),
+                                        )
+                                })
+                                .collect(),
+                        ))
+                })
+                .await?;
+            for t in resp.topics {
+                for p in t.partitions {
+                    let tp = (t.name.0.to_string(), p.partition_index);
+                    match p.error_code {
+                        0 => {
+                            if let Some(slot) = self.positions.get_mut(&tp) {
+                                *slot = Some(p.offset);
+                            }
+                        }
+                        NOT_LEADER_OR_FOLLOWER
+                        | LEADER_NOT_AVAILABLE
+                        | UNKNOWN_TOPIC_OR_PARTITION
+                        | FENCED_LEADER_EPOCH
+                        | UNKNOWN_LEADER_EPOCH
+                        | OFFSET_NOT_AVAILABLE => {
+                            self.metadata_stale = true;
+                        }
+                        code => bail!("list offsets {}/{}: {}", tp.0, tp.1, error_text(code)),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_fetch(
+        &mut self,
+        resp: FetchResponse,
+        requested: &[(TopicPartitionKey, i64)],
+        events: &mut Vec<Event>,
+    ) {
+        if resp.error_code != 0 {
+            events.push(Event::Error(anyhow!(
+                "fetch: {}",
+                error_text(resp.error_code)
+            )));
+            self.metadata_stale = true;
+            return;
+        }
+        let offsets: HashMap<&TopicPartitionKey, i64> =
+            requested.iter().map(|(tp, o)| (tp, *o)).collect();
+        for t in resp.responses {
+            let topic = t.topic.0.to_string();
+            for p in t.partitions {
+                let tp = (topic.clone(), p.partition_index);
+                let Some(&fetch_offset) = offsets.get(&tp) else {
+                    continue;
+                };
+                match p.error_code {
+                    0 => {}
+                    OFFSET_OUT_OF_RANGE => {
+                        if let Some(slot) = self.positions.get_mut(&tp) {
+                            *slot = None;
+                        }
+                        continue;
+                    }
+                    UNKNOWN_TOPIC_OR_PARTITION
+                    | LEADER_NOT_AVAILABLE
+                    | NOT_LEADER_OR_FOLLOWER
+                    | REPLICA_NOT_AVAILABLE
+                    | KAFKA_STORAGE_ERROR
+                    | FENCED_LEADER_EPOCH
+                    | UNKNOWN_LEADER_EPOCH => {
+                        self.metadata_stale = true;
+                        continue;
+                    }
+                    code => {
+                        events.push(Event::Error(anyhow!(
+                            "fetch {topic}/{}: {}",
+                            p.partition_index,
+                            error_text(code)
+                        )));
+                        continue;
+                    }
+                }
+                let Some(data) = p.records else { continue };
+                match decode_partition(&topic, p.partition_index, data, fetch_offset) {
+                    Ok((records, next)) => {
+                        // Only advance if the partition is still ours.
+                        if let Some(slot) = self.positions.get_mut(&tp)
+                            && *slot == Some(fetch_offset)
+                        {
+                            *slot = Some(next);
+                        }
+                        events.extend(records.into_iter().map(Event::Record));
+                    }
+                    Err(e) => events.push(Event::Error(e)),
+                }
+            }
+        }
+    }
+
+    /// Leaves the consumer group, if any.
+    pub async fn close(&mut self) {
+        if let Some(g) = self.group.as_mut() {
+            g.leave(&self.client).await;
+        }
+    }
+}
+
+async fn fetch(
+    client: &Client,
+    leader: i32,
+    parts: &[(TopicPartitionKey, i64)],
+) -> Result<FetchResponse> {
+    let mut topics: BTreeMap<&str, Vec<FetchPartition>> = BTreeMap::new();
+    for ((t, p), off) in parts {
+        topics.entry(t.as_str()).or_default().push(
+            FetchPartition::default()
+                .with_partition(*p)
+                .with_fetch_offset(*off)
+                .with_partition_max_bytes(PARTITION_MAX_BYTES),
+        );
+    }
+    let topics: Vec<FetchTopic> = topics
+        .into_iter()
+        .map(|(t, ps)| {
+            FetchTopic::default()
+                .with_topic(TopicName(StrBytes::from_string(t.to_string())))
+                .with_partitions(ps)
+        })
+        .collect();
+    client
+        .call(Target::Node(leader), |_| {
+            Ok(FetchRequest::default()
+                .with_replica_id(BrokerId(-1))
+                .with_max_wait_ms(FETCH_MAX_WAIT_MS)
+                .with_min_bytes(1)
+                .with_max_bytes(FETCH_MAX_BYTES)
+                .with_isolation_level(0)
+                .with_topics(topics.clone()))
+        })
+        .await
+}
+
+/// Convenience used by the TUI and tests: the records only, errors dropped.
+pub fn records_only(events: Vec<Event>) -> Vec<Record> {
+    events
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Record(r) => Some(r),
+            Event::Error(_) => None,
+        })
+        .collect()
+}

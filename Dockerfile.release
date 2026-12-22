@@ -1,0 +1,14 @@
+# Release image: packages a prebuilt static musl binary (no compile step).
+# The release workflow lays the binaries out as linux/<arch>/kafko-rs and
+# buildx sets TARGETPLATFORM per platform. For local builds from source use
+# the regular Dockerfile.
+
+FROM alpine:3.22 AS certs
+RUN apk add --no-cache ca-certificates
+
+FROM scratch
+ARG TARGETPLATFORM
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY ${TARGETPLATFORM}/kafko-rs /kafko-rs
+USER 65532:65532
+ENTRYPOINT ["/kafko-rs"]
