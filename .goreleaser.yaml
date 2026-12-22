@@ -54,6 +54,7 @@ archives:
       - README.md
       - LICENSE
       - examples/config.toml
+      - docs/tutorial.md
 
 nfpms:
   - id: kafko-rs
@@ -79,6 +80,8 @@ nfpms:
         dst: /usr/share/doc/kafko-rs/README.md
       - src: ./examples/config.toml
         dst: /usr/share/doc/kafko-rs/examples/config.toml
+      - src: ./docs/tutorial.md
+        dst: /usr/share/doc/kafko-rs/docs/tutorial.md
     rpm:
       group: Applications/System
     deb:

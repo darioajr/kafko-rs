@@ -24,8 +24,11 @@ kafko-rs installs side by side with the Go kafko: every artifact is named `kafko
 ### Homebrew (macOS / Linux)
 
 ```sh
+brew trust darioajr/tap
 brew install darioajr/tap/kafko-rs
 ```
+
+Homebrew 7 refuses formulae from third-party taps until you trust them; `brew trust` is needed once per tap.
 
 ### Linux packages (.deb / .rpm / .apk / Arch)
 
@@ -96,6 +99,8 @@ echo '{"id":1,"total":42.0}' | kafko-rs produce -b localhost:9092 -t orders
 # produce with key extracted by separator and a header
 echo "user-1:hello" | kafko-rs produce -b localhost:9092 -t greetings -K --key-separator=":" -H source=cli
 ```
+
+New to Kafka or to kafko-rs? The **[tutorial](docs/tutorial.md)** starts a local broker and walks through every command: topics, produce, consume, formats, consumer groups and the TUI.
 
 ---
 
