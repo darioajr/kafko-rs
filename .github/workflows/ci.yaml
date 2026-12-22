@@ -27,9 +27,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: rustsec/audit-check@v2
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      # Fails on vulnerabilities and yanked crates; unmaintained/unsound
+      # advisories are printed as warnings.
+      - run: cargo audit --deny yanked
 
   test:
     runs-on: ${{ matrix.os }}
