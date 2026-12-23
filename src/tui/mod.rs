@@ -441,7 +441,10 @@ impl App {
         ])
         .areas(area);
 
-        f.render_widget(Paragraph::new(Span::styled("kafko", title_style())), title);
+        f.render_widget(
+            Paragraph::new(Span::styled("kafko-rs", title_style())),
+            title,
+        );
         let heading = if self.topic_filter_editing || !self.topic_filter.is_empty() {
             Line::from(vec![
                 Span::raw("/ "),
@@ -499,7 +502,7 @@ impl App {
 
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(format!("kafko · {}", self.current_topic), title_style()),
+                Span::styled(format!("kafko-rs · {}", self.current_topic), title_style()),
                 Span::raw("  "),
                 Span::styled(format!("({} messages)", self.records.len()), faint()),
             ])),
