@@ -77,7 +77,15 @@ fn topic_lifecycle_produce_consume() {
         "{out}"
     );
 
-    let out = ok(&kafko(&b, &["topics", "list"], None));
+    // A new topic can take a moment to show up in every broker's metadata.
+    let mut out = String::new();
+    for _ in 0..20 {
+        out = ok(&kafko(&b, &["topics", "list"], None));
+        if out.lines().any(|l| l.starts_with(&topic)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     assert!(
         out.lines()
             .any(|l| l.starts_with(&topic) && l.contains(" 3 ")),
