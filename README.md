@@ -188,6 +188,22 @@ Without `--tls-ca`, the system trust store is used (`SSL_CERT_FILE` is honoured;
 
 ---
 
+## Performance
+
+Local single-node broker (Podman), Apple Silicon, 100 B records, 3 partitions, 5 runs:
+
+| | kafko-rs main | kafko (Go) 0.4.0 | kcat 1.7.0 | Java console 4.3.1 |
+|---|--:|--:|--:|--:|
+| consume 1M | **394 ms** | 2055 ms | 518 ms | 3325 ms |
+| produce 200k | 178 ms | 37.1 s | **167 ms** | 1449 ms |
+| produce 200k, lz4 | **74 ms** | 37.4 s | 86 ms | 1429 ms |
+| peak RSS | **18 MB** | 58 MB | 26 MB | n/a |
+| metadata (startup) | **7 ms** | 16 ms | 84 ms | n/a |
+
+Uncompressed produce is limited by the host-to-VM port forwarding here: kafko-rs and kcat both hit it and tie within the noise. Methodology, all numbers and how to run the comparison yourself (`make bench`) are in [bench/README.md](bench/README.md).
+
+---
+
 ## Differences from the Go version
 
 Command names, flags, profile format and output are kept compatible. Deliberate changes:
@@ -195,6 +211,7 @@ Command names, flags, profile format and output are kept compatible. Deliberate 
 * `-p/--partition` on `produce` is honoured (franz-go's default partitioner ignored it). Keyed records use murmur2, so they land on the same partition as with the Java client.
 * `consume -p N` without `-o` consumes that partition from the reset position (`--from-beginning` or latest); `-o` without `-p` is rejected instead of being silently ignored.
 * `-n N` stops after exactly N records.
+* `produce` batches records instead of sending and acknowledging them one at a time: up to `--batch-size` bytes per partition (default 1 MB), waiting at most `--linger-ms` for more (default 5 ms), with up to 5 requests in flight per broker. The order within a partition is preserved, retries included. Unkeyed records go to a sticky partition that changes with every batch, so bulk loads spread over all partitions. If a batch fails, the command stops and reports how many records were acknowledged.
 * A pinned partition that does not exist, an unreachable cluster or bad credentials fail fast with a clear error; a missing topic produces one warning and the consumer waits for it.
 * The binary is `kafko-rs`, so both versions can be installed at once; `version` prints the `rustc` version instead of the Go version.
 
@@ -210,6 +227,7 @@ make test       # unit tests
 make lint       # rustfmt + clippy -D warnings
 make kafka-up   # single-node KRaft broker on localhost:19092 (docker or podman)
 make it         # integration tests against it
+make bench      # compare with kafko (Go), kcat and the Java console clients
 make docker     # FROM-scratch image, built from source
 make snapshot   # goreleaser dry run: every target, archives, packages, formula
 make musl       # static linux binaries (needs cargo-zigbuild)

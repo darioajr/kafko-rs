@@ -112,6 +112,8 @@ seq 1 10000 | k produce -t events --compression zstd
 
 Durability is set with `--acks all|leader|none` (default `all`), and `-p N` forces a partition.
 
+Records are sent in batches: kafko-rs waits up to 5 ms (`--linger-ms`) for more lines before sending, so piped input goes out in large requests while a line typed by hand still shows up right away.
+
 ## 5. Consume
 
 Without `--from-beginning` a consumer starts at the end of the topic and waits for new records. Stop it with Ctrl-C, or let `-n N` stop it after N records.
