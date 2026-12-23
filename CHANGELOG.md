@@ -2,6 +2,61 @@
 
 All notable changes to kafko-rs will be documented in this file.
 
+## [0.2.0] - 2026-12-23
+
+### 🐛 Bug Fixes
+
+- **consume:** Keep memory flat on large reads
+Reuse one event buffer across polls and decode records straight into it.
+    A fresh multi-megabyte vector per fetch was left resident by the macOS
+    allocator, so peak RSS grew with the number of records (167 MB for 2M);
+    it now stays around 16 MB.
+([dccf984](https://github.com/darioajr/kafko-rs/commit/dccf98477352f23ad7613709afc7ed7a853157b3))
+- Show kafko-rs in the TUI title
+([bf82521](https://github.com/darioajr/kafko-rs/commit/bf825213967a86ff7ec75fb7bebae29ff0d36608))
+
+### 📚 Documentation
+
+- Update CHANGELOG.md for v0.1.0
+([491382c](https://github.com/darioajr/kafko-rs/commit/491382c221b7c2b8ccb5f9e8066e861bcfdb5004))
+- Add docs [no-ci]
+([8139d07](https://github.com/darioajr/kafko-rs/commit/8139d07d1dd3607e763b99ce4a51a6d3e1d14160))
+- Document batched produce and benchmark results
+([a44af29](https://github.com/darioajr/kafko-rs/commit/a44af2964d2376166b54398bf612a496849668c8))
+
+### 📦 Miscellaneous
+
+- **release:** 0.2.0
+([027a0ed](https://github.com/darioajr/kafko-rs/commit/027a0ed5deca7b2b656cd811ff1b52729c61cc54))
+
+### 🚀 Features
+
+- **bench:** Compare against kafko (Go), kcat and the Java console clients
+bench/bench.sh measures startup, consume, produce (plain and lz4), peak
+    memory and installed size with hyperfine; `make bench` runs it against the
+    local broker.
+([53dda4b](https://github.com/darioajr/kafko-rs/commit/53dda4bcc6e13a72fe4fd059764b42f099dab2df))
+- **produce:** Batch records and pipeline requests
+Records are grouped per partition into one v2 record batch of up to
+    --batch-size bytes (default 1 MB), sealed when full or after --linger-ms
+    (default 5 ms). Up to 5 produce requests run concurrently per broker, each
+    on its own connection, with at most one batch per partition in flight, so
+    order within a partition holds across retries. Unkeyed records use a
+    sticky partition that rotates with every batch. stdin is read on its own
+    thread so input, encoding and the network overlap.
+
+    Also fixes record batch encoding: with a fixed sequence of -1 the encoder
+    split every record into its own batch (61 B header each).
+
+    On failure the command stops and reports how many records were
+    acknowledged.
+([5b467c7](https://github.com/darioajr/kafko-rs/commit/5b467c7c8a7341078ea61eef71b8c803970d3eac))
+
+### 🧪 Tests
+
+- Wait for a new topic to show up in the listing
+([fb2fa5e](https://github.com/darioajr/kafko-rs/commit/fb2fa5e331fdb44555146f3c54c34d0fc09d41a2))
+
 ## [0.1.0] - 2026-12-22
 
 ### 🐛 Bug Fixes
