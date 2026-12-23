@@ -50,11 +50,24 @@ const CONTROL_FLAG: i16 = 0x20;
 pub fn decode_partition(
     topic: &str,
     partition: i32,
-    mut data: Bytes,
+    data: Bytes,
     fetch_offset: i64,
 ) -> Result<(Vec<Record>, i64)> {
-    let mut next = fetch_offset;
     let mut out = Vec::new();
+    let next = decode_partition_with(topic, partition, data, fetch_offset, |r| out.push(r))?;
+    Ok((out, next))
+}
+
+/// Like [`decode_partition`], but hands each record to `emit` instead of
+/// collecting them, so the caller can append to a buffer it reuses.
+pub fn decode_partition_with(
+    topic: &str,
+    partition: i32,
+    mut data: Bytes,
+    fetch_offset: i64,
+    mut emit: impl FnMut(Record),
+) -> Result<i64> {
+    let mut next = fetch_offset;
     while data.len() >= BATCH_LENGTH_OFFSET + 4 {
         let base_offset = i64::from_be_bytes(data[0..8].try_into().unwrap());
         let batch_len = i32::from_be_bytes(
@@ -93,7 +106,7 @@ pub fn decode_partition(
                 if r.offset < next || r.control {
                     continue;
                 }
-                out.push(Record {
+                emit(Record {
                     topic: topic.to_string(),
                     partition,
                     offset: r.offset,
@@ -110,7 +123,57 @@ pub fn decode_partition(
         }
         next = next.max(batch_end);
     }
-    Ok((out, next))
+    Ok(next)
+}
+
+/// Builds one record for [`encode_records`]. `offset` is its position in the
+/// batch (0, 1, 2…); the broker assigns the real offsets.
+pub fn new_record(
+    key: Option<Bytes>,
+    value: Option<Bytes>,
+    headers: &[(String, Bytes)],
+    timestamp_ms: i64,
+    offset: i64,
+) -> kafka_protocol::records::Record {
+    let mut hdrs = IndexMap::with_capacity(headers.len());
+    for (k, v) in headers {
+        hdrs.insert(StrBytes::from_string(k.clone()), Some(v.clone()));
+    }
+    kafka_protocol::records::Record {
+        transactional: false,
+        control: false,
+        delete_horizon: false,
+        partition_leader_epoch: -1,
+        producer_id: -1,
+        producer_epoch: -1,
+        timestamp_type: TimestampType::Creation,
+        offset,
+        // No idempotence: the batch's base sequence must be -1. The encoder
+        // starts a new batch whenever `offset - sequence` changes, so the
+        // sequence has to move with the offset for records to share a batch.
+        sequence: (offset as i32).wrapping_sub(1),
+        timestamp: timestamp_ms,
+        key,
+        value,
+        headers: hdrs,
+    }
+}
+
+/// Encodes records into one v2 record batch.
+pub fn encode_records(
+    records: &[kafka_protocol::records::Record],
+    compression: Compression,
+) -> Result<Bytes> {
+    let mut buf = BytesMut::new();
+    RecordBatchEncoder::encode(
+        &mut buf,
+        records.iter(),
+        &RecordEncodeOptions {
+            version: 2,
+            compression,
+        },
+    )?;
+    Ok(buf.freeze())
 }
 
 /// Encodes one record into a v2 record batch.
@@ -121,35 +184,10 @@ pub fn encode_batch(
     timestamp_ms: i64,
     compression: Compression,
 ) -> Result<Bytes> {
-    let mut hdrs = IndexMap::with_capacity(headers.len());
-    for (k, v) in headers {
-        hdrs.insert(StrBytes::from_string(k.clone()), Some(v.clone()));
-    }
-    let record = kafka_protocol::records::Record {
-        transactional: false,
-        control: false,
-        delete_horizon: false,
-        partition_leader_epoch: -1,
-        producer_id: -1,
-        producer_epoch: -1,
-        timestamp_type: TimestampType::Creation,
-        offset: 0,
-        sequence: -1,
-        timestamp: timestamp_ms,
-        key,
-        value,
-        headers: hdrs,
-    };
-    let mut buf = BytesMut::new();
-    RecordBatchEncoder::encode(
-        &mut buf,
-        std::iter::once(&record),
-        &RecordEncodeOptions {
-            version: 2,
-            compression,
-        },
-    )?;
-    Ok(buf.freeze())
+    encode_records(
+        &[new_record(key, value, headers, timestamp_ms, 0)],
+        compression,
+    )
 }
 
 /// Kafka's murmur2 (the Java client's default key partitioner hash).
@@ -193,6 +231,44 @@ pub fn partition_for_key(key: &[u8], num_partitions: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_records_share_one_batch() {
+        let records: Vec<_> = (0..500)
+            .map(|i| {
+                new_record(
+                    Some(Bytes::from(format!("k{i}"))),
+                    Some(Bytes::from(format!("value {i}"))),
+                    &[],
+                    1_700_000_000_000 + i,
+                    i,
+                )
+            })
+            .collect();
+        let data = encode_records(&records, Compression::None).unwrap();
+        // one batch: its length field covers the whole buffer
+        let batch_len = i32::from_be_bytes(
+            data[BATCH_LENGTH_OFFSET..BATCH_LENGTH_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(BATCH_LENGTH_OFFSET + 4 + batch_len as usize, data.len());
+        // base sequence -1 (not idempotent)
+        assert_eq!(i32::from_be_bytes(data[53..57].try_into().unwrap()), -1);
+        let last_delta = i32::from_be_bytes(
+            data[LAST_OFFSET_DELTA_OFFSET..LAST_OFFSET_DELTA_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(last_delta, 499);
+
+        let (decoded, next) = decode_partition("t", 0, data, 0).unwrap();
+        assert_eq!(next, 500);
+        assert_eq!(decoded.len(), 500);
+        assert_eq!(decoded[499].offset, 499);
+        assert_eq!(decoded[499].value_bytes(), b"value 499");
+        assert_eq!(decoded[7].key_bytes(), b"k7");
+    }
 
     /// Vectors from Apache Kafka's UtilsTest#testMurmur2.
     #[test]

@@ -1,17 +1,19 @@
-use std::io::BufRead;
+use std::io::{BufRead, BufReader, Read};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use clap::Args;
+use tokio::sync::mpsc;
 
 use super::{GlobalArgs, resolve_client_options};
 use crate::kafka::{ProduceRecord, Producer, ProducerOptions};
 
 pub const EXAMPLES: &str = r#"Examples:
-  echo "hello" | kafko produce -t orders
-  cat events.jsonl | kafko produce -t events --acks=all
-  kafko produce -t users -K --key-separator=":" <<< "u1:{\"name\":\"alice\"}"
-  kafko produce -t logs -H trace-id=abc -H source=web < lines.txt"#;
+  echo "hello" | kafko-rs produce -t orders
+  cat events.jsonl | kafko-rs produce -t events --acks=all
+  kafko-rs produce -t users -K --key-separator=":" <<< "u1:{\"name\":\"alice\"}"
+  kafko-rs produce -t logs -H trace-id=abc -H source=web < lines.txt"#;
 
 /// Longest accepted input line (same limit as the Go version's scanner).
 const MAX_LINE: usize = 16 * 1024 * 1024;
@@ -45,11 +47,25 @@ pub struct ProduceArgs {
     /// Force partition (default: hash by key)
     #[arg(short = 'p', long, default_value_t = -1, allow_negative_numbers = true, hide_default_value = true)]
     pub partition: i32,
+
+    /// Max time a batch waits for more records before it is sent
+    #[arg(long, default_value_t = 5, value_name = "MS")]
+    pub linger_ms: u64,
+
+    /// Max batch size per partition, in bytes
+    #[arg(long, default_value_t = 1_000_000, value_name = "BYTES")]
+    pub batch_size: usize,
 }
+
+/// Records handed from the stdin thread to the producer at once, at most.
+const CHUNK: usize = 1024;
 
 pub async fn run(g: &GlobalArgs, a: ProduceArgs) -> Result<()> {
     if a.topic.is_empty() {
         bail!("--topic is required");
+    }
+    if a.batch_size == 0 {
+        bail!("--batch-size must be greater than 0");
     }
     let client_opts = resolve_client_options(g)?;
     let mut producer = Producer::new(
@@ -57,26 +73,116 @@ pub async fn run(g: &GlobalArgs, a: ProduceArgs) -> Result<()> {
         &ProducerOptions {
             required_acks: a.acks.clone(),
             compression: a.compression.clone(),
+            linger: Some(Duration::from_millis(a.linger_ms)),
+            batch_bytes: Some(a.batch_size),
         },
     )?;
     let headers = parse_headers(&a.headers)?;
 
-    let stdin = std::io::stdin();
-    let mut input = stdin.lock();
-    let mut line = Vec::new();
-    let mut count = 0u64;
-    while read_line(&mut input, &mut line).context("read stdin")? {
-        let rec = build_record(&line, &a, &headers);
-        producer.produce(&rec).await.context("produce")?;
-        count += 1;
+    // stdin is read on its own thread, so reading and parsing overlap with
+    // encoding and the network.
+    let (tx, rx) = mpsc::channel(64);
+    {
+        let a = a.clone();
+        std::thread::spawn(move || {
+            read_input(
+                BufReader::with_capacity(1 << 20, std::io::stdin()),
+                &a,
+                &headers,
+                &tx,
+            )
+        });
     }
-    eprintln!("kafko-rs: produced {count} messages to {}", a.topic);
-    Ok(())
+
+    match pump(&mut producer, rx).await {
+        Ok(()) => {
+            eprintln!(
+                "kafko-rs: produced {} messages to {}",
+                producer.acked(),
+                a.topic
+            );
+            Ok(())
+        }
+        Err(e) if producer.sent() == 0 => Err(e),
+        Err(e) => Err(anyhow!(
+            "{e:#} ({} of {} messages acknowledged)",
+            producer.acked(),
+            producer.sent()
+        )),
+    }
+}
+
+/// Feeds records to the producer as they arrive and sends what is left at
+/// end of input. A read error stops the input, but what was read before it
+/// is still delivered.
+async fn pump(
+    producer: &mut Producer,
+    mut rx: mpsc::Receiver<Result<Vec<ProduceRecord>>>,
+) -> Result<()> {
+    let mut read_error = None;
+    loop {
+        tokio::select! {
+            biased;
+            r = producer.tick(), if producer.has_work() => r.context("produce")?,
+            msg = rx.recv() => match msg {
+                Some(Ok(chunk)) => {
+                    for rec in chunk {
+                        producer.send(rec).await.context("produce")?;
+                    }
+                }
+                Some(Err(e)) => {
+                    read_error = Some(e);
+                    break;
+                }
+                None => break,
+            },
+        }
+    }
+    producer.flush().await.context("produce")?;
+    match read_error {
+        Some(e) => Err(e.context("read stdin")),
+        None => Ok(()),
+    }
+}
+
+/// Reads lines into records and sends them in chunks. A chunk is sent as soon
+/// as no complete line is left in the buffer, so a line typed interactively
+/// goes out at once while piped input travels in chunks of up to [`CHUNK`].
+fn read_input<R: Read>(
+    mut input: BufReader<R>,
+    a: &ProduceArgs,
+    headers: &[(String, Bytes)],
+    tx: &mpsc::Sender<Result<Vec<ProduceRecord>>>,
+) {
+    let mut line = Vec::new();
+    let mut chunk = Vec::with_capacity(CHUNK);
+    loop {
+        match read_line(&mut input, &mut line) {
+            Ok(true) => chunk.push(build_record(&line, a, headers)),
+            Ok(false) => break,
+            Err(e) => {
+                if !chunk.is_empty() {
+                    let _ = tx.blocking_send(Ok(std::mem::take(&mut chunk)));
+                }
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+        }
+        if chunk.len() >= CHUNK || !input.buffer().contains(&b'\n') {
+            let full = std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK));
+            if tx.blocking_send(Ok(full)).is_err() {
+                return; // producer gave up
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        let _ = tx.blocking_send(Ok(chunk));
+    }
 }
 
 /// Reads one line without its trailing "\n" / "\r\n" (bufio.ScanLines
 /// semantics). Returns false at EOF.
-fn read_line(r: &mut dyn BufRead, line: &mut Vec<u8>) -> Result<bool> {
+fn read_line(r: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool> {
     line.clear();
     loop {
         let buf = r.fill_buf()?;
@@ -160,6 +266,8 @@ mod tests {
             acks: "all".into(),
             compression: String::new(),
             partition: -1,
+            linger_ms: 5,
+            batch_size: 1_000_000,
         }
     }
 

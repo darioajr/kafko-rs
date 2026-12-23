@@ -38,8 +38,9 @@ type Shared = Arc<AsyncMutex<Option<BrokerConn>>>;
 struct State {
     /// node id → "host:port"
     addrs: HashMap<i32, String>,
-    /// node id → pooled connection
-    conns: HashMap<i32, Shared>,
+    /// (node id, lane) → pooled connection. Lane 0 is the default; other
+    /// lanes are extra connections for requests that run concurrently.
+    conns: HashMap<(i32, usize), Shared>,
     /// connection opened to a seed address
     bootstrap: Option<Shared>,
 }
@@ -115,7 +116,7 @@ impl Client {
         let mut st = self.state.lock().unwrap();
         if st.addrs.get(&node_id) != Some(&addr) {
             st.addrs.insert(node_id, addr);
-            st.conns.remove(&node_id);
+            st.conns.retain(|(id, _), _| *id != node_id);
         }
     }
 
@@ -125,7 +126,7 @@ impl Client {
         ids
     }
 
-    fn slot(&self, target: Target) -> Shared {
+    fn slot(&self, target: Target, lane: usize) -> Shared {
         let mut st = self.state.lock().unwrap();
         match target {
             Target::Any => {
@@ -138,7 +139,7 @@ impl Client {
             }
             Target::Node(id) => st
                 .conns
-                .entry(id)
+                .entry((id, lane))
                 .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
                 .clone(),
         }
@@ -186,7 +187,18 @@ impl Client {
         R: Request,
         F: Fn(i16) -> Result<R>,
     {
-        let slot = self.slot(target);
+        self.call_on(target, 0, build).await
+    }
+
+    /// Like [`Client::call`], on connection `lane` to the target. Requests on
+    /// different lanes to the same broker run concurrently, each on its own
+    /// connection (opened on first use).
+    pub async fn call_on<R, F>(&self, target: Target, lane: usize, build: F) -> Result<R::Response>
+    where
+        R: Request,
+        F: Fn(i16) -> Result<R>,
+    {
+        let slot = self.slot(target, lane);
         let mut guard = slot.lock().await;
         let mut attempt = 0;
         loop {
@@ -219,7 +231,16 @@ impl Client {
         R: Request,
         F: Fn(i16) -> Result<R>,
     {
-        let slot = self.slot(target);
+        self.call_oneway_on(target, 0, build).await
+    }
+
+    /// Like [`Client::call_oneway`], on connection `lane` to the target.
+    pub async fn call_oneway_on<R, F>(&self, target: Target, lane: usize, build: F) -> Result<()>
+    where
+        R: Request,
+        F: Fn(i16) -> Result<R>,
+    {
+        let slot = self.slot(target, lane);
         let mut guard = slot.lock().await;
         if guard.as_ref().is_none_or(|c| c.is_poisoned()) {
             *guard = Some(self.dial(target).await?);
@@ -266,7 +287,7 @@ impl Client {
                 let addr = join_host_port(&b.host, b.port);
                 if st.addrs.get(&b.node_id) != Some(&addr) {
                     st.addrs.insert(b.node_id, addr);
-                    st.conns.remove(&b.node_id);
+                    st.conns.retain(|(id, _), _| *id != b.node_id);
                 }
             }
         }

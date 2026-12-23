@@ -150,6 +150,63 @@ fn topic_lifecycle_produce_consume() {
 }
 
 #[test]
+fn bulk_produce_keeps_every_record_in_order() {
+    let Some(b) = brokers() else { return };
+    let topic = unique("kafko-it-bulk");
+    ok(&kafko(&b, &["topics", "create", &topic, "-p", "3"], None));
+
+    // 50k keyed records, small batches so several requests and partitions
+    // are in play.
+    let n = 50_000;
+    let input: String = (0..n).map(|i| format!("k{}:{i}\n", i % 17)).collect();
+    let out = kafko(
+        &b,
+        &[
+            "produce",
+            "-t",
+            &topic,
+            "-K",
+            "--key-separator",
+            ":",
+            "--batch-size",
+            "16384",
+        ],
+        Some(&input),
+    );
+    ok(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("produced {n} messages")));
+
+    let n_arg = n.to_string();
+    let out = ok(&kafko(
+        &b,
+        &[
+            "consume",
+            "-t",
+            &topic,
+            "--from-beginning",
+            "-n",
+            &n_arg,
+            "-K",
+            "--key-separator",
+            ":",
+        ],
+        None,
+    ));
+    let mut last: std::collections::HashMap<&str, i64> = Default::default();
+    let mut seen = std::collections::HashSet::new();
+    for line in out.lines() {
+        let (k, v) = line.split_once(':').unwrap();
+        let v: i64 = v.parse().unwrap();
+        assert!(seen.insert(v), "duplicate record {v}");
+        if let Some(prev) = last.insert(k, v) {
+            assert!(v > prev, "key {k}: {v} after {prev}");
+        }
+    }
+    assert_eq!(seen.len(), n);
+    ok(&kafko(&b, &["topics", "delete", &topic], None));
+}
+
+#[test]
 fn compression_codecs_roundtrip() {
     let Some(b) = brokers() else { return };
     let topic = unique("kafko-it-codec");
