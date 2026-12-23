@@ -30,6 +30,10 @@ test: ## Unit tests
 it: ## Integration tests against $(KAFKA_PORT) (see kafka-up)
 	KAFKO_TEST_BROKERS=localhost:$(KAFKA_PORT) cargo test --locked --test integration
 
+.PHONY: bench
+bench: ## Benchmark against kafko (Go), kcat... on $(KAFKA_PORT) (see bench/README.md)
+	BROKERS=localhost:$(KAFKA_PORT) bench/bench.sh
+
 .PHONY: lint
 lint: ## rustfmt check + clippy (warnings are errors)
 	cargo fmt --check
