@@ -8,13 +8,13 @@ use crate::format;
 use crate::kafka::{ConsumeOptions, Consumer, Event};
 
 pub const EXAMPLES: &str = "Examples:
-  kafko consume -t orders --from-beginning
-  kafko consume -t orders -t payments -G my-app
-  kafko consume -t orders -p 0 -o 1234 -n 10
-  kafko consume -t orders -f json --pretty
-  kafko consume -t binary -f hex
-  kafko consume -t events -f msgpack --pretty
-  kafko consume -t orders -f proto --proto-file=order.desc --proto-message=Order";
+  kafko-rs consume -t orders --from-beginning
+  kafko-rs consume -t orders -t payments -G my-app
+  kafko-rs consume -t orders -p 0 -o 1234 -n 10
+  kafko-rs consume -t orders -f json --pretty
+  kafko-rs consume -t binary -f hex
+  kafko-rs consume -t events -f msgpack --pretty
+  kafko-rs consume -t orders -f proto --proto-file=order.desc --proto-message=Order";
 
 #[derive(Debug, Clone, Args)]
 pub struct ConsumeArgs {
@@ -142,12 +142,13 @@ async fn pump(
     let stop = shutdown_signal();
     tokio::pin!(stop);
     let mut count = 0u64;
+    let mut events = Vec::new();
     loop {
-        let events = tokio::select! {
+        tokio::select! {
             _ = &mut stop => return Ok(()),
-            events = consumer.poll() => events,
-        };
-        for ev in events {
+            () = consumer.poll_into(&mut events) => {}
+        }
+        for ev in events.drain(..) {
             match ev {
                 Event::Error(e) => eprintln!("kafko-rs: {e:#}"),
                 Event::Record(r) => {

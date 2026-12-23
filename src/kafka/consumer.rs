@@ -17,7 +17,7 @@ use kafka_protocol::protocol::StrBytes;
 use super::client::{Client, Target};
 use super::conn::error_text;
 use super::group::{GroupMember, TopicPartitionKey};
-use super::records::{Record, decode_partition};
+use super::records::{Record, decode_partition_with};
 use super::{ClientOptions, Event};
 
 const FETCH_MAX_WAIT_MS: i32 = 500;
@@ -122,10 +122,19 @@ impl Consumer {
     /// Never returns an empty vector without having waited a little.
     pub async fn poll(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
-        if let Err(e) = self.prepare(&mut events).await {
+        self.poll_into(&mut events).await;
+        events
+    }
+
+    /// Like [`poll`](Self::poll), but appends to `events`. Reusing one buffer
+    /// across polls keeps the allocation (several MB per full fetch) instead
+    /// of allocating and growing a new vector every cycle, which the system
+    /// allocator may not hand back promptly.
+    pub async fn poll_into(&mut self, events: &mut Vec<Event>) {
+        if let Err(e) = self.prepare(events).await {
             events.push(Event::Error(e));
             tokio::time::sleep(ERROR_BACKOFF).await;
-            return events;
+            return;
         }
 
         // Group partitions with a known position by leader.
@@ -143,7 +152,7 @@ impl Consumer {
         if by_leader.is_empty() {
             tokio::time::sleep(MISSING_TOPIC_RETRY).await;
             self.metadata_stale = true;
-            return events;
+            return;
         }
 
         let client = &self.client;
@@ -156,7 +165,7 @@ impl Consumer {
         let mut had_error = false;
         for (leader, parts, resp) in results {
             match resp {
-                Ok(resp) => self.handle_fetch(resp, &parts, &mut events),
+                Ok(resp) => self.handle_fetch(resp, &parts, events),
                 Err(e) => {
                     had_error = true;
                     self.metadata_stale = true;
@@ -169,7 +178,6 @@ impl Consumer {
         if had_error {
             tokio::time::sleep(ERROR_BACKOFF).await;
         }
-        events
     }
 
     /// Group membership, partition discovery, leader lookup and offset
@@ -366,17 +374,25 @@ impl Consumer {
                     }
                 }
                 let Some(data) = p.records else { continue };
-                match decode_partition(&topic, p.partition_index, data, fetch_offset) {
-                    Ok((records, next)) => {
+                let start = events.len();
+                let decoded =
+                    decode_partition_with(&topic, p.partition_index, data, fetch_offset, |r| {
+                        events.push(Event::Record(r))
+                    });
+                match decoded {
+                    Ok(next) => {
                         // Only advance if the partition is still ours.
                         if let Some(slot) = self.positions.get_mut(&tp)
                             && *slot == Some(fetch_offset)
                         {
                             *slot = Some(next);
                         }
-                        events.extend(records.into_iter().map(Event::Record));
                     }
-                    Err(e) => events.push(Event::Error(e)),
+                    Err(e) => {
+                        // Drop the partial partition: it is fetched again.
+                        events.truncate(start);
+                        events.push(Event::Error(e));
+                    }
                 }
             }
         }
