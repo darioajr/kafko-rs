@@ -2,6 +2,26 @@
 
 All notable changes to kafko-rs will be documented in this file.
 
+## [0.3.0] - 2026-12-26
+
+### 📚 Documentation
+
+- Update CHANGELOG.md for v0.2.0
+([fa6f1dc](https://github.com/darioajr/kafko-rs/commit/fa6f1dccb2c2e7202986fcd05c9fde6259ef6c92))
+
+### 📦 Miscellaneous
+
+- **release:** 0.3.0
+([0d009ca](https://github.com/darioajr/kafko-rs/commit/0d009caf1c8db674a379b1359e365cf589e5a9ae))
+
+### 🚀 Features
+
+- Add offset commits, group lag and enterprise authentication
+Preserve repeated Kafka headers and explicit timestamps, including zero. Show committed and end offsets for consumer groups and support opt-in commits after successful output.
+
+    Add OAUTHBEARER, optional OIDC, Kerberos and system OpenSSL with FIPS checks. Include a UBI build and interoperability tests against the Apache Kafka CLI.
+([3dfc7c0](https://github.com/darioajr/kafko-rs/commit/3dfc7c054a887e900b4ebfc3a7eb3aa2619a5fbe))
+
 ## [0.2.0] - 2026-12-23
 
 ### 🐛 Bug Fixes
