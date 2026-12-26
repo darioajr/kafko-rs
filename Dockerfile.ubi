@@ -1,0 +1,18 @@
+# Full client linked to the distribution's OpenSSL 3 and MIT Kerberos.
+# Build with podman build -f Dockerfile.ubi -t kafko-rs:ubi .
+FROM registry.access.redhat.com/ubi9/ubi:latest AS build
+RUN dnf --disablerepo='*' --enablerepo=ubi-9-baseos-rpms,ubi-9-appstream-rpms \
+    install -y --setopt=install_weak_deps=False cargo gcc-c++ make clang-devel \
+    pkgconf-pkg-config openssl-devel krb5-devel && dnf clean all
+WORKDIR /src
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY src ./src
+RUN cargo build --release --locked --features enterprise
+
+FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
+# The minimal base provides these packages. Verify the runtime, including
+# the FIPS module, without downloading an additional set of libraries.
+RUN rpm -q ca-certificates openssl-libs openssl-fips-provider krb5-libs
+COPY --from=build /src/target/release/kafko-rs /usr/local/bin/kafko-rs
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/kafko-rs", "--tls-openssl"]

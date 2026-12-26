@@ -1,12 +1,10 @@
 //! Record types, fetch-response batch decoding and the Kafka partitioner hash.
 
-use anyhow::{Context, Result, bail};
-use bytes::{Bytes, BytesMut};
-use kafka_protocol::indexmap::IndexMap;
-use kafka_protocol::protocol::StrBytes;
-use kafka_protocol::records::{
-    Compression, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
-};
+use anyhow::{Context, Result, bail, ensure};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use kafka_protocol::compression::{self as cmpr, Compressor, Decompressor};
+use kafka_protocol::records::{Compression, RecordBatchDecoder, TimestampType};
+use prost::encoding::{decode_varint, encode_varint};
 
 /// A consumed record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,7 +34,7 @@ const BATCH_LENGTH_OFFSET: usize = 8;
 const MAGIC_OFFSET: usize = 16;
 const ATTRIBUTES_OFFSET: usize = 21;
 const LAST_OFFSET_DELTA_OFFSET: usize = 23;
-const MIN_BATCH_HEADER: usize = 27;
+const HEADER_SIZE: usize = 61;
 const CONTROL_FLAG: i16 = 0x20;
 
 /// Decodes the record batches of one fetched partition.
@@ -76,7 +74,7 @@ pub fn decode_partition_with(
                 .unwrap(),
         );
         let total = BATCH_LENGTH_OFFSET + 4 + usize::try_from(batch_len).unwrap_or(0);
-        if total < MIN_BATCH_HEADER {
+        if total < HEADER_SIZE {
             bail!("corrupt record batch at offset {base_offset} (length {batch_len})");
         }
         if data.len() < total {
@@ -96,83 +94,203 @@ pub fn decode_partition_with(
                 .try_into()
                 .unwrap(),
         );
-        let mut batch = data.split_to(total);
-        let batch_end = base_offset + i64::from(last_delta) + 1;
-
+        ensure!(last_delta >= 0, "negative last offset delta");
+        let batch = data.split_to(total);
+        let batch_end = base_offset
+            .checked_add(i64::from(last_delta) + 1)
+            .context("batch offset overflow")?;
         if attributes & CONTROL_FLAG == 0 && batch_end > next {
-            let set = RecordBatchDecoder::decode(&mut batch)
+            decode_batch(batch, topic, partition, next, &mut emit)
                 .with_context(|| format!("decode batch at {topic}/{partition}@{base_offset}"))?;
-            for r in set.records {
-                if r.offset < next || r.control {
-                    continue;
-                }
-                emit(Record {
-                    topic: topic.to_string(),
-                    partition,
-                    offset: r.offset,
-                    timestamp: r.timestamp,
-                    key: r.key,
-                    value: r.value,
-                    headers: r
-                        .headers
-                        .into_iter()
-                        .map(|(k, v)| (k.to_string(), v))
-                        .collect(),
-                });
-            }
         }
         next = next.max(batch_end);
     }
     Ok(next)
 }
 
-/// Builds one record for [`encode_records`]. `offset` is its position in the
-/// batch (0, 1, 2…); the broker assigns the real offsets.
+/// Kafka v2 records use an ordered list of headers. kafka-protocol's
+/// Record maps names to a single value, so use its batch validation and
+/// compression, but read and write the record bodies as lists.
+fn read_long(buf: &mut Bytes) -> Result<i64> {
+    let v = decode_varint(buf)?;
+    Ok((v >> 1) as i64 ^ -((v & 1) as i64))
+}
+
+fn read_int(buf: &mut Bytes) -> Result<i32> {
+    i32::try_from(read_long(buf)?).context("invalid record varint")
+}
+
+fn read_bytes(buf: &mut Bytes) -> Result<Option<Bytes>> {
+    match read_int(buf)? {
+        -1 => Ok(None),
+        n if n >= 0 && n as usize <= buf.len() => Ok(Some(buf.split_to(n as usize))),
+        _ => bail!("invalid record field length"),
+    }
+}
+
+fn decode_batch(
+    mut batch: Bytes,
+    topic: &str,
+    partition: i32,
+    next: i64,
+    emit: &mut impl FnMut(Record),
+) -> Result<()> {
+    let info = RecordBatchDecoder::decode_batch_info(&mut batch.clone())?
+        .pop()
+        .context("missing batch header")?;
+    let append_time = i64::from_be_bytes(batch[35..43].try_into().unwrap());
+    batch.advance(HEADER_SIZE);
+    let decode = |data: &mut Bytes| -> Result<()> {
+        for _ in 0..info.record_count {
+            let mut body = read_bytes(data)?.context("null record")?;
+            body.try_get_u8()?; // reserved attributes
+            let ts_delta = read_long(&mut body)?;
+            let timestamp = match info.timestamp_type {
+                TimestampType::Creation => info
+                    .min_timestamp
+                    .checked_add(ts_delta)
+                    .context("timestamp overflow")?,
+                TimestampType::LogAppend => append_time,
+            };
+            let offset = info
+                .min_offset
+                .checked_add(i64::from(read_int(&mut body)?))
+                .context("offset overflow")?;
+            let key = read_bytes(&mut body)?;
+            let value = read_bytes(&mut body)?;
+            let count = usize::try_from(read_int(&mut body)?)?;
+            ensure!(count <= body.len() / 2, "invalid header count");
+            let mut headers = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                let name = read_bytes(&mut body)?.context("null header name")?;
+                headers.push((
+                    std::str::from_utf8(&name)?.to_owned(),
+                    read_bytes(&mut body)?,
+                ));
+            }
+            ensure!(body.is_empty(), "invalid record length");
+            if offset >= next {
+                emit(Record {
+                    topic: topic.to_owned(),
+                    partition,
+                    offset,
+                    timestamp,
+                    key,
+                    value,
+                    headers,
+                });
+            }
+        }
+        ensure!(data.is_empty(), "trailing bytes in record batch");
+        Ok(())
+    };
+    match info.compression {
+        Compression::None => cmpr::None::decompress(&mut batch, decode),
+        Compression::Gzip => cmpr::Gzip::decompress(&mut batch, decode),
+        Compression::Snappy => cmpr::Snappy::decompress(&mut batch, decode),
+        Compression::Lz4 => cmpr::Lz4::decompress(&mut batch, decode),
+        Compression::Zstd => cmpr::Zstd::decompress(&mut batch, decode),
+    }
+}
+
+/// Builds one record for encode_records. Offsets are relative to the batch.
 pub fn new_record(
     key: Option<Bytes>,
     value: Option<Bytes>,
     headers: &[(String, Bytes)],
     timestamp_ms: i64,
     offset: i64,
-) -> kafka_protocol::records::Record {
-    let mut hdrs = IndexMap::with_capacity(headers.len());
-    for (k, v) in headers {
-        hdrs.insert(StrBytes::from_string(k.clone()), Some(v.clone()));
-    }
-    kafka_protocol::records::Record {
-        transactional: false,
-        control: false,
-        delete_horizon: false,
-        partition_leader_epoch: -1,
-        producer_id: -1,
-        producer_epoch: -1,
-        timestamp_type: TimestampType::Creation,
+) -> Record {
+    Record {
         offset,
-        // No idempotence: the batch's base sequence must be -1. The encoder
-        // starts a new batch whenever `offset - sequence` changes, so the
-        // sequence has to move with the offset for records to share a batch.
-        sequence: (offset as i32).wrapping_sub(1),
         timestamp: timestamp_ms,
         key,
         value,
-        headers: hdrs,
+        headers: headers
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect(),
+        ..Default::default()
     }
 }
 
-/// Encodes records into one v2 record batch.
-pub fn encode_records(
-    records: &[kafka_protocol::records::Record],
-    compression: Compression,
-) -> Result<Bytes> {
-    let mut buf = BytesMut::new();
-    RecordBatchEncoder::encode(
-        &mut buf,
-        records.iter(),
-        &RecordEncodeOptions {
-            version: 2,
-            compression,
-        },
-    )?;
+fn put_long(buf: &mut BytesMut, n: i64) {
+    encode_varint(((n << 1) ^ (n >> 63)) as u64, buf);
+}
+
+fn put_len(buf: &mut BytesMut, n: usize) -> Result<()> {
+    put_long(buf, i32::try_from(n)?.into());
+    Ok(())
+}
+
+fn put_bytes(buf: &mut BytesMut, bytes: Option<&[u8]>) -> Result<()> {
+    if let Some(b) = bytes {
+        put_len(buf, b.len())?;
+        buf.extend_from_slice(b);
+    } else {
+        put_long(buf, -1);
+    }
+    Ok(())
+}
+
+/// One non-idempotent magic-v2 batch. Kafka assigns the base offset.
+pub fn encode_records(records: &[Record], compression: Compression) -> Result<Bytes> {
+    let Some(first) = records.first() else {
+        return Ok(Bytes::new());
+    };
+    let mut buf = BytesMut::with_capacity(HEADER_SIZE);
+    buf.put_i64(first.offset);
+    buf.put_i32(0); // length
+    buf.put_i32(-1); // leader epoch
+    buf.put_i8(2);
+    buf.put_u32(0); // CRC
+    buf.put_i16(compression as i16);
+    buf.put_i32(i32::try_from(records.len() - 1)?);
+    buf.put_i64(first.timestamp);
+    buf.put_i64(records.iter().map(|r| r.timestamp).max().unwrap());
+    buf.put_i64(-1); // producer ID
+    buf.put_i16(-1); // producer epoch
+    buf.put_i32(-1); // sequence
+    buf.put_i32(i32::try_from(records.len())?);
+    let encode = |out: &mut BytesMut| -> Result<()> {
+        let mut body = BytesMut::new();
+        for (i, r) in records.iter().enumerate() {
+            ensure!(
+                first.offset.checked_add(i as i64) == Some(r.offset),
+                "non-contiguous batch offsets"
+            );
+            body.clear();
+            body.put_u8(0);
+            put_long(
+                &mut body,
+                r.timestamp
+                    .checked_sub(first.timestamp)
+                    .context("timestamp delta overflow")?,
+            );
+            put_len(&mut body, i)?;
+            put_bytes(&mut body, r.key.as_deref())?;
+            put_bytes(&mut body, r.value.as_deref())?;
+            put_len(&mut body, r.headers.len())?;
+            for (k, v) in &r.headers {
+                put_bytes(&mut body, Some(k.as_bytes()))?;
+                put_bytes(&mut body, v.as_deref())?;
+            }
+            put_len(out, body.len())?;
+            out.extend_from_slice(&body);
+        }
+        Ok(())
+    };
+    match compression {
+        Compression::None => cmpr::None::compress(&mut buf, encode),
+        Compression::Gzip => cmpr::Gzip::compress(&mut buf, encode),
+        Compression::Snappy => cmpr::Snappy::compress(&mut buf, encode),
+        Compression::Lz4 => cmpr::Lz4::compress(&mut buf, encode),
+        Compression::Zstd => cmpr::Zstd::compress(&mut buf, encode),
+    }?;
+    let len = i32::try_from(buf.len() - 12)?;
+    let crc = crc_fast::crc32_iscsi(&buf[ATTRIBUTES_OFFSET..]);
+    buf[8..12].copy_from_slice(&len.to_be_bytes());
+    buf[17..21].copy_from_slice(&crc.to_be_bytes());
     Ok(buf.freeze())
 }
 
@@ -316,6 +434,50 @@ mod tests {
                 recs[0].headers,
                 vec![("h".into(), Some(Bytes::from_static(b"1")))]
             );
+        }
+    }
+
+    #[test]
+    fn duplicate_null_and_binary_headers_and_non_monotone_times() {
+        let headers = vec![
+            ("a".into(), Some(Bytes::from_static(b"1"))),
+            ("b".into(), None),
+            ("a".into(), Some(Bytes::from_static(b"\xff"))),
+            ("a".into(), Some(Bytes::new())),
+        ];
+        let records: Vec<_> = [200, 0, 300]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| Record {
+                offset: i as i64,
+                timestamp: t,
+                headers: headers.clone(),
+                ..Default::default()
+            })
+            .collect();
+        for codec in [
+            Compression::None,
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Lz4,
+            Compression::Zstd,
+        ] {
+            let data = encode_records(&records, codec).unwrap();
+            let (read, next) = decode_partition("", 0, data, 0).unwrap();
+            assert_eq!(next, 3);
+            assert_eq!(read, records);
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_batches_and_truncated_fields() {
+        let mut data = encode_batch(None, None, &[], 0, Compression::None)
+            .unwrap()
+            .to_vec();
+        *data.last_mut().unwrap() ^= 1;
+        assert!(decode_partition("t", 0, data.into(), 0).is_err());
+        for bad in [vec![0x80], vec![0x03], vec![0x04, 0]] {
+            assert!(read_bytes(&mut Bytes::from(bad)).is_err());
         }
     }
 

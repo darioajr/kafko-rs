@@ -2,7 +2,7 @@
 //!
 //! The binary lives in `main.rs`; this library exposes the pieces so they can
 //! be reused (and tested) independently: a pure-Rust Kafka client
-//! ([`kafka`]), output formatters ([`format`]), TOML profiles ([`config`]),
+//! ([`kafka`]), output formatters ([`mod@format`]), TOML profiles ([`config`]),
 //! the command tree ([`cli`]) and the interactive UI ([`tui`]).
 
 pub mod cli;

@@ -90,6 +90,30 @@ mod tests {
     }
 
     #[test]
+    fn json_preserves_header_multiplicity_and_bytes() {
+        let mut r = rec();
+        r.headers
+            .push(("trace".into(), Some(Bytes::from_static(b"def"))));
+        r.headers.push(("null".into(), None));
+        r.headers
+            .push(("binary".into(), Some(Bytes::from_static(b"\xff"))));
+        let text = render(
+            Options {
+                format: "json".into(),
+                headers: true,
+                ..Default::default()
+            },
+            &r,
+        );
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["headers"]["trace"], serde_json::json!(["abc", "def"]));
+        assert_eq!(v["headers"]["a"], "z");
+        assert_eq!(v["header_entries"][1]["key"], "a");
+        assert!(v["header_entries"][3]["value_base64"].is_null());
+        assert_eq!(v["header_entries"][4]["value_base64"], "/w==");
+    }
+
+    #[test]
     fn raw() {
         assert_eq!(render(Options::default(), &rec()), "{\"id\":1}\n");
         let o = Options {

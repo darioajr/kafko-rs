@@ -40,6 +40,23 @@ pub async fn run(g: &GlobalArgs, cmd: GroupsCommand) -> Result<()> {
                 writeln!(tw, "{}\t{}\t{}", m.member_id, m.client_id, m.client_host)?;
             }
             tw.flush()?;
+            if !d.offsets.is_empty() {
+                writeln!(
+                    tw,
+                    "\nTOPIC\tPARTITION\tCURRENT-OFFSET\tLOG-END-OFFSET\tLAG"
+                )?;
+                let display = |n: Option<i64>| n.map_or_else(|| "-".into(), |v| v.to_string());
+                for ((t, p), row) in d.offsets {
+                    writeln!(
+                        tw,
+                        "{t}\t{p}\t{}\t{}\t{}",
+                        display(row.committed),
+                        display(row.log_end),
+                        display(row.lag())
+                    )?;
+                }
+                tw.flush()?;
+            }
         }
     }
     Ok(())

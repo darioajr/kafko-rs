@@ -205,7 +205,14 @@ printf 'u1:x\nu2:y\nu3:z\nu4:w\n' | k produce -t orders -K --key-separator :
 
 Stop both members with Ctrl-C and describe again: the group is `Empty`, because members leave the group on exit.
 
-As in the Go version, groups never commit offsets: `-G` only splits partitions between members. Committed offsets written by other tools are used as starting positions.
+By default `-G` resumes at committed offsets and leaves them unchanged. Try a fresh group to save the next position on exit, then inspect the committed offset and lag.
+
+```sh
+k consume -t orders -G checkpoint-demo --from-beginning -n 1 --commit
+k groups describe checkpoint-demo
+```
+
+For continuous consumption, `--auto-commit` commits after each successful output flush. A downstream process can still fail after that flush. See [consumer group offsets](../README.md#consumer-group-offsets).
 
 ## 8. TUI
 
@@ -253,5 +260,5 @@ The container was started with `--rm`, so stopping it also deletes its data. On 
 ## Next steps
 
 - [Profiles](../README.md#profiles): save brokers, TLS and SASL settings per cluster.
-- [Authentication](../README.md#authentication): TLS, mTLS, SASL/PLAIN and SCRAM.
+- [Authentication](../README.md#authentication): TLS, mTLS, PLAIN, SCRAM, OAuth, Kerberos and OpenSSL.
 - `kafko-rs <command> --help` lists every flag.

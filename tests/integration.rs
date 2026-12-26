@@ -278,3 +278,172 @@ fn describe_missing_topic_fails() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not found"));
 }
+
+#[test]
+fn commits_only_emitted_records_and_describes_inactive_group() {
+    let Some(b) = brokers() else { return };
+    let topic = unique("kafko-commit");
+    let group = unique("kafko-progress");
+    ok(&kafko(&b, &["topics", "create", &topic, "-p", "1"], None));
+    ok(&kafko(
+        &b,
+        &[
+            "produce",
+            "-t",
+            &topic,
+            "-H",
+            "a=1",
+            "-H",
+            "b=x",
+            "-H",
+            "a=2",
+            "--timestamp-ms",
+            "0",
+            "--compression",
+            "lz4",
+        ],
+        Some("first\nsecond\nthird\n"),
+    ));
+    for (mode, expected, next, lag) in [
+        ("", "first", "0", "3"),
+        ("--commit", "first", "1", "2"),
+        ("--auto-commit", "second", "2", "1"),
+    ] {
+        let mut args = vec![
+            "consume",
+            "-G",
+            &group,
+            "-t",
+            &topic,
+            "--from-beginning",
+            "-n",
+            "1",
+            "-H",
+            "-f",
+            "json",
+        ];
+        if !mode.is_empty() {
+            args.push(mode);
+        }
+        let line = ok(&kafko(&b, &args, None));
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["value"], expected);
+        assert_eq!(v["timestamp_ms"], 0);
+        assert_eq!(v["headers"]["a"], serde_json::json!(["1", "2"]));
+        assert_eq!(v["header_entries"][1]["key"], "b");
+        let desc = ok(&kafko(&b, &["groups", "describe", &group], None));
+        let row = desc.lines().find(|l| l.starts_with(&topic));
+        if mode.is_empty() {
+            assert!(row.is_none(), "{desc}");
+        } else {
+            assert_eq!(
+                row.unwrap_or_default()
+                    .split_whitespace()
+                    .collect::<Vec<_>>(),
+                [topic.as_str(), "0", next, "3", lag],
+                "{desc}"
+            );
+        }
+    }
+    ok(&kafko(&b, &["topics", "delete", &topic], None));
+}
+
+#[tokio::test]
+async fn auto_commit_tracks_acknowledged_offsets_across_polls_and_close() {
+    use kafko_rs::kafka::{Client, ClientOptions, ConsumeOptions, Consumer, Event};
+    let Some(b) = brokers() else { return };
+    let topic = unique("kafko-ack");
+    let group = unique("kafko-auto");
+    let opts = ClientOptions {
+        brokers: vec![b.clone()],
+        ..Default::default()
+    };
+    ok(&kafko(&b, &["topics", "create", &topic, "-p", "1"], None));
+    ok(&kafko(&b, &["produce", "-t", &topic], Some("one\ntwo\n")));
+    let admin = Client::new(&opts).unwrap();
+    let mut c = Consumer::connect(
+        &opts,
+        ConsumeOptions {
+            group: Some(group.clone()),
+            topics: vec![topic.clone()],
+            from_beginning: true,
+            auto_commit: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let key = (topic.clone(), 0);
+    let records = c.poll().await;
+    let Event::Record(first) = &records[0] else {
+        panic!("no record: {records:?}")
+    };
+    assert_eq!(first.offset, 0);
+    c.store_offset(first).unwrap();
+    let mut bad = first.clone();
+    bad.offset = 100;
+    assert!(c.store_offset(&bad).is_err());
+    let desc = admin.describe_group(&group).await.unwrap();
+    assert_eq!(desc.offsets[&key].committed, None);
+    assert_eq!(desc.offsets[&key].lag(), None);
+    ok(&kafko(&b, &["produce", "-t", &topic], Some("three\n")));
+    let events = c.poll().await;
+    let Event::Record(last) = &events[0] else {
+        panic!("no record: {events:?}")
+    };
+    assert_eq!(last.offset, 2);
+    assert!(c.store_offset(first).is_err());
+    assert_eq!(
+        admin.describe_group(&group).await.unwrap().offsets[&key].committed,
+        Some(1)
+    );
+    c.store_offset(last).unwrap();
+    c.close().await.unwrap();
+    let desc = admin.describe_group(&group).await.unwrap();
+    assert_eq!(desc.offsets[&key].committed, Some(3));
+    assert_eq!(desc.offsets[&key].lag(), Some(0));
+    ok(&kafko(&b, &["topics", "delete", &topic], None));
+}
+
+#[test]
+fn failed_output_does_not_commit() {
+    let Some(b) = brokers() else { return };
+    let topic = unique("kafko-closed-pipe");
+    let group = unique("kafko-no-progress");
+    ok(&kafko(&b, &["topics", "create", &topic, "-p", "1"], None));
+    ok(&kafko(
+        &b,
+        &["produce", "-t", &topic],
+        Some("must-replay\n"),
+    ));
+    for mode in ["--auto-commit", "--commit"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_kafko-rs"))
+            .args([
+                "-b",
+                &b,
+                "consume",
+                "-t",
+                &topic,
+                "-G",
+                &group,
+                "--from-beginning",
+                mode,
+                "-n",
+                "1",
+            ])
+            .env(
+                "KAFKO_CONFIG_DIR",
+                std::env::temp_dir().join("kafko-it-no-config"),
+            )
+            .stdout(writer)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let desc = ok(&kafko(&b, &["groups", "describe", &group], None));
+        assert!(desc.contains("Empty") && !desc.contains(&topic), "{desc}");
+    }
+    ok(&kafko(&b, &["topics", "delete", &topic], None));
+}

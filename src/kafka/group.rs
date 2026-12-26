@@ -1,18 +1,20 @@
 //! Classic consumer-group membership (JoinGroup/SyncGroup/Heartbeat) with
 //! the "range" assignor, compatible with Java and franz-go members.
 //!
-//! Like the Go kafko, offsets are never committed: the group spreads
-//! partitions across members, and committed offsets (if any were written by
-//! other tools) are only used as the starting position.
+//! Fetch offsets without joining for admin operations. Commits require a live generation.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use kafka_protocol::messages::OffsetCommitRequest;
 use kafka_protocol::messages::consumer_protocol_assignment::TopicPartition as AssignedTopic;
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::leave_group_request::MemberIdentity;
+use kafka_protocol::messages::offset_commit_request::{
+    OffsetCommitRequestPartition, OffsetCommitRequestTopic,
+};
 use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
 use kafka_protocol::messages::{
@@ -270,6 +272,14 @@ impl GroupMember {
             })
             .collect();
 
+        self.fetch_offsets(client, Some(topics)).await
+    }
+
+    pub(crate) async fn fetch_offsets(
+        &mut self,
+        client: &Client,
+        topics: Option<Vec<OffsetFetchRequestTopic>>,
+    ) -> Result<HashMap<TopicPartitionKey, i64>> {
         for attempt in 0..10u32 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -280,7 +290,7 @@ impl GroupMember {
                 .call(Target::Node(coordinator), |_| {
                     Ok(OffsetFetchRequest::default()
                         .with_group_id(GroupId(s(&group)))
-                        .with_topics(Some(topics.clone())))
+                        .with_topics(topics.clone()))
                 })
                 .await
                 .context("offset fetch")?;
@@ -296,12 +306,18 @@ impl GroupMember {
             let mut out = HashMap::new();
             for t in resp.topics {
                 for p in t.partitions {
-                    let off = if p.error_code == 0 {
-                        p.committed_offset
-                    } else {
-                        -1
-                    };
-                    out.insert((t.name.0.to_string(), p.partition_index), off);
+                    if p.error_code != 0 {
+                        bail!(
+                            "offset fetch {}/{}: {}",
+                            t.name.0,
+                            p.partition_index,
+                            error_text(p.error_code)
+                        );
+                    }
+                    out.insert(
+                        (t.name.0.to_string(), p.partition_index),
+                        p.committed_offset,
+                    );
                 }
             }
             return Ok(out);
@@ -309,12 +325,79 @@ impl GroupMember {
         bail!("offset fetch: coordinator unavailable")
     }
 
+    /// Commit the next offsets under the generation that delivered the records.
+    pub(crate) async fn commit(
+        &mut self,
+        client: &Client,
+        offsets: &BTreeMap<TopicPartitionKey, i64>,
+    ) -> Result<()> {
+        if !self.joined {
+            bail!("cannot commit outside a live group generation")
+        }
+        let coordinator = self.coordinator(client).await?;
+        let mut by_topic: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+        for ((t, p), next) in offsets {
+            by_topic.entry(t).or_default().push(
+                OffsetCommitRequestPartition::default()
+                    .with_partition_index(*p)
+                    .with_committed_offset(*next),
+            );
+        }
+        let req = OffsetCommitRequest::default()
+            .with_group_id(GroupId(s(&self.group)))
+            .with_generation_id_or_member_epoch(self.generation)
+            .with_member_id(s(&self.member_id))
+            .with_topics(
+                by_topic
+                    .into_iter()
+                    .map(|(t, ps)| {
+                        OffsetCommitRequestTopic::default()
+                            .with_name(TopicName(s(t)))
+                            .with_partitions(ps)
+                    })
+                    .collect(),
+            );
+        let resp = client
+            .call(Target::Node(coordinator), |_| Ok(req.clone()))
+            .await
+            .context("offset commit")?;
+        let mut confirmed = BTreeSet::new();
+        for t in resp.topics {
+            for p in t.partitions {
+                let code = p.error_code;
+                match code {
+                    0 => {
+                        confirmed.insert((t.name.0.to_string(), p.partition_index));
+                        continue;
+                    }
+                    NOT_COORDINATOR | COORDINATOR_NOT_AVAILABLE => self.coordinator = None,
+                    REBALANCE_IN_PROGRESS | ILLEGAL_GENERATION | UNKNOWN_MEMBER_ID => {
+                        self.joined = false
+                    }
+                    _ => {}
+                }
+                bail!(
+                    "offset commit {}/{}: {}",
+                    t.name.0,
+                    p.partition_index,
+                    error_text(code)
+                );
+            }
+        }
+        if offsets.keys().any(|tp| !confirmed.contains(tp)) {
+            bail!("incomplete offset commit response")
+        }
+        Ok(())
+    }
+
     /// Leaves the group (best effort).
     pub async fn leave(&mut self, client: &Client) {
         if self.member_id.is_empty() {
             return;
         }
+        self.joined = false;
         let Some(coordinator) = self.coordinator else {
+            self.member_id.clear();
             return;
         };
         let (group, member_id) = (self.group.clone(), self.member_id.clone());
@@ -332,7 +415,6 @@ impl GroupMember {
             }),
         )
         .await;
-        self.joined = false;
         self.member_id.clear();
     }
 }
@@ -381,7 +463,7 @@ fn encode_assignment(parts: &[TopicPartitionKey]) -> Result<Bytes> {
     Ok(buf.freeze())
 }
 
-fn decode_assignment(raw: &Bytes) -> Result<Vec<TopicPartitionKey>> {
+pub(crate) fn decode_assignment(raw: &Bytes) -> Result<Vec<TopicPartitionKey>> {
     let mut buf = raw.clone();
     if buf.remaining() < 2 {
         return Ok(Vec::new()); // no partitions for this member

@@ -27,3 +27,21 @@ tls = true
 tls_ca_file   = "/etc/kafko/ca.pem"
 tls_cert_file = "/etc/kafko/client.pem"
 tls_key_file  = "/etc/kafko/client.key"
+
+# Requires the oidc feature and KAFKO_OAUTH_CLIENT_SECRET.
+[profiles.oidc]
+brokers = ["kafka.internal:9093"]
+tls = true
+sasl_mechanism = "OAUTHBEARER"
+sasl_username = "reports"
+oauth_token_url = "https://id.example.org/oauth/token"
+oauth_scope = "kafka"
+# For a mounted access token, replace the URL and scope with oauth_token_file.
+
+# Requires the enterprise build and a Kerberos credential cache.
+[profiles.kerberos]
+brokers = ["kafka.internal:9093"]
+tls_openssl = true
+sasl_mechanism = "GSSAPI"
+kerberos_service = "kafka"
+# tls_fips = true  # Requires a configured OpenSSL FIPS provider.

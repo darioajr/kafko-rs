@@ -14,6 +14,8 @@ use kafka_protocol::protocol::StrBytes;
 
 use super::client::{Client, Metadata, Target};
 use super::conn::{KafkaError, error_text};
+use super::consumer::list_offsets;
+use super::group::{GroupMember, TopicPartitionKey, decode_assignment};
 
 // Error codes used for retry decisions.
 pub const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
@@ -41,6 +43,19 @@ pub struct GroupDescription {
     pub protocol_type: String,
     pub protocol: String,
     pub members: Vec<GroupMemberInfo>,
+    pub offsets: BTreeMap<TopicPartitionKey, GroupOffset>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GroupOffset {
+    pub committed: Option<i64>,
+    pub log_end: Option<i64>,
+}
+
+impl GroupOffset {
+    pub fn lag(&self) -> Option<i64> {
+        Some(self.log_end? - self.committed?)
+    }
 }
 
 fn topic_name(s: &str) -> TopicName {
@@ -228,7 +243,24 @@ impl Client {
                 .ok_or_else(|| anyhow!("group {group:?} not found"))?;
             match g.error_code {
                 0 => {
+                    let mut offsets = BTreeMap::new();
+                    if g.protocol_type.as_str() == "consumer" {
+                        for m in &g.members {
+                            for tp in decode_assignment(&m.member_assignment)? {
+                                offsets.insert(tp, GroupOffset::default());
+                            }
+                        }
+                    }
+                    // Null topics means all committed partitions, even after the last member left.
+                    for (tp, off) in GroupMember::new(group, &[])
+                        .fetch_offsets(self, None)
+                        .await?
+                    {
+                        offsets.entry(tp).or_default().committed = (off >= 0).then_some(off);
+                    }
+                    self.fill_log_ends(&mut offsets).await?;
                     return Ok(GroupDescription {
+                        offsets,
                         group: g.group_id.0.to_string(),
                         state: g.group_state.to_string(),
                         protocol_type: g.protocol_type.to_string(),
@@ -252,6 +284,51 @@ impl Client {
             }
         }
         Err(last.unwrap_or_else(|| anyhow!("unknown error")))
+    }
+
+    async fn fill_log_ends(
+        &self,
+        offsets: &mut BTreeMap<TopicPartitionKey, GroupOffset>,
+    ) -> Result<()> {
+        if offsets.is_empty() {
+            return Ok(());
+        }
+        let mut names: Vec<_> = offsets.keys().map(|(t, _)| t.clone()).collect();
+        names.dedup();
+        let md = self.metadata(Some(&names)).await?;
+        let mut leaders: BTreeMap<i32, BTreeMap<&str, Vec<i32>>> = BTreeMap::new();
+        for (t, p) in offsets.keys() {
+            if let Some(part) = md.topics.get(t).and_then(|topic| topic.partitions.get(p))
+                && part.leader >= 0
+            {
+                leaders
+                    .entry(part.leader)
+                    .or_default()
+                    .entry(t)
+                    .or_default()
+                    .push(*p);
+            }
+        }
+        let responses = join_all(
+            leaders
+                .iter()
+                .map(|(&leader, topics)| list_offsets(self, leader, topics, -1)),
+        )
+        .await;
+        for resp in responses {
+            for t in resp?.topics {
+                for p in t.partitions {
+                    if p.error_code == 0
+                        && p.offset >= 0
+                        && let Some(row) =
+                            offsets.get_mut(&(t.name.0.to_string(), p.partition_index))
+                    {
+                        row.log_end = Some(p.offset);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

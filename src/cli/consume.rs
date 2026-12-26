@@ -31,6 +31,14 @@ pub struct ConsumeArgs {
     #[arg(short = 'G', long, default_value = "", hide_default_value = true)]
     pub group: String,
 
+    /// Commit emitted offsets on normal exit (requires -G)
+    #[arg(long, conflicts_with = "auto_commit")]
+    pub commit: bool,
+
+    /// Commit after each successful output flush (requires -G)
+    #[arg(long)]
+    pub auto_commit: bool,
+
     /// Start at the earliest offset
     #[arg(long)]
     pub from_beginning: bool,
@@ -96,6 +104,9 @@ pub async fn run(g: &GlobalArgs, a: ConsumeArgs) -> Result<()> {
         bail!("at least one --topic is required");
     }
 
+    if (a.commit || a.auto_commit) && (a.group.is_empty() || a.partition >= 0) {
+        bail!("committing offsets requires --group without --partition");
+    }
     let stdout = std::io::stdout();
     let formatter = format::new(format::Options {
         format: a.format.clone(),
@@ -114,6 +125,8 @@ pub async fn run(g: &GlobalArgs, a: ConsumeArgs) -> Result<()> {
         &client_opts,
         ConsumeOptions {
             topics,
+            // The CLI must flush stdout before committing and propagate commit errors.
+            auto_commit: false,
             group: (!a.group.is_empty()).then(|| a.group.clone()),
             from_beginning: a.from_beginning,
             partition: (a.partition >= 0).then_some(a.partition),
@@ -123,12 +136,16 @@ pub async fn run(g: &GlobalArgs, a: ConsumeArgs) -> Result<()> {
     .await?;
 
     let mut out = BufWriter::new(stdout.lock());
-    let result = pump(&mut consumer, formatter.as_ref(), &mut out, a.limit).await;
+    let result = pump(&mut consumer, formatter.as_ref(), &mut out, &a).await;
     let flushed = out.flush().map_err(anyhow::Error::from);
-    consumer.close().await;
+    let mut result = result.and(flushed);
+    if result.is_ok() && (a.commit || a.auto_commit) {
+        result = consumer.commit().await;
+    }
+    consumer.close().await?;
 
-    match result.and(flushed) {
-        Err(e) if is_broken_pipe(&e) => Ok(()),
+    match result {
+        Err(e) if !a.commit && !a.auto_commit && is_broken_pipe(&e) => Ok(()),
         other => other,
     }
 }
@@ -137,7 +154,7 @@ async fn pump(
     consumer: &mut Consumer,
     formatter: &dyn format::Formatter,
     out: &mut dyn Write,
-    limit: u64,
+    args: &ConsumeArgs,
 ) -> Result<()> {
     let stop = shutdown_signal();
     tokio::pin!(stop);
@@ -153,13 +170,19 @@ async fn pump(
                 Event::Error(e) => eprintln!("kafko-rs: {e:#}"),
                 Event::Record(r) => {
                     formatter.write_record(out, &r)?;
+                    if args.commit || args.auto_commit {
+                        consumer.store_offset(&r)?;
+                    }
                     count += 1;
-                    if limit > 0 && count >= limit {
+                    if args.limit > 0 && count >= args.limit {
                         return Ok(());
                     }
                 }
             }
         }
         out.flush()?;
+        if args.auto_commit {
+            consumer.commit().await?;
+        }
     }
 }

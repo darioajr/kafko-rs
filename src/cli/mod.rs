@@ -21,7 +21,7 @@ use crate::kafka::{AuthOptions, ClientOptions};
 const LONG_ABOUT: &str = "kafko-rs is a modern, container-friendly Kafka CLI.
 
 Produce, consume, and inspect Kafka topics with a Unix pipe philosophy.
-No JVM, no librdkafka — just a single static binary.";
+No JVM or librdkafka. The default build supports static linking.";
 
 const VERSION: &str = concat!(
     env!("KAFKO_VERSION"),
@@ -114,7 +114,35 @@ pub struct GlobalArgs {
     #[arg(long, global = true)]
     pub tls_insecure: bool,
 
-    /// SASL mechanism: PLAIN|SCRAM-SHA-256|SCRAM-SHA-512
+    /// Use system OpenSSL for TLS (openssl-tls feature)
+    #[arg(long, global = true)]
+    pub tls_openssl: bool,
+
+    /// Require verified TLS via OpenSSL 3 with FIPS defaults enabled
+    #[arg(long, global = true)]
+    pub tls_fips: bool,
+
+    /// Read a bearer token from FILE on each connection (or KAFKO_OAUTH_TOKEN)
+    #[arg(long, global = true, default_value = "", hide_default_value = true)]
+    pub oauth_token_file: String,
+
+    /// HTTPS OIDC token endpoint for client credentials (oidc feature)
+    #[arg(long, global = true, default_value = "", hide_default_value = true)]
+    pub oauth_token_url: String,
+
+    /// Space-separated OAuth scopes
+    #[arg(long, global = true, default_value = "", hide_default_value = true)]
+    pub oauth_scope: String,
+
+    /// PEM CA bundle for the OIDC endpoint
+    #[arg(long, global = true, default_value = "", hide_default_value = true)]
+    pub oauth_ca_file: String,
+
+    /// Kerberos service name (default kafka, kerberos feature)
+    #[arg(long, global = true, default_value = "", hide_default_value = true)]
+    pub kerberos_service: String,
+
+    /// SASL mechanism: PLAIN|SCRAM-SHA-256|SCRAM-SHA-512|OAUTHBEARER|GSSAPI
     #[arg(
         long,
         global = true,
@@ -124,7 +152,7 @@ pub struct GlobalArgs {
     )]
     pub sasl_mechanism: String,
 
-    /// SASL username
+    /// SASL username or OIDC client ID
     #[arg(
         long,
         global = true,
@@ -240,6 +268,13 @@ pub fn resolve_client_options(g: &GlobalArgs) -> Result<ClientOptions> {
         },
         client_id: prof.client_id,
         auth: AuthOptions {
+            tls_openssl: g.tls_openssl || prof.tls_openssl,
+            tls_fips: g.tls_fips || prof.tls_fips,
+            oauth_token_file: pick(&g.oauth_token_file, prof.oauth_token_file),
+            oauth_token_url: pick(&g.oauth_token_url, prof.oauth_token_url),
+            oauth_scope: pick(&g.oauth_scope, prof.oauth_scope),
+            oauth_ca_file: pick(&g.oauth_ca_file, prof.oauth_ca_file),
+            kerberos_service: pick(&g.kerberos_service, prof.kerberos_service),
             tls: g.tls || prof.tls,
             tls_ca_file: pick(&g.tls_ca, prof.tls_ca_file),
             tls_cert_file: pick(&g.tls_cert, prof.tls_cert_file),

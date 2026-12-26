@@ -20,6 +20,10 @@ const MAX_LINE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Args)]
 pub struct ProduceArgs {
+    /// Creation time in Unix milliseconds (including 0), defaults to now
+    #[arg(long, alias="timestamp", value_parser=clap::value_parser!(i64).range(0..))]
+    pub timestamp_ms: Option<i64>,
+
     /// Topic to produce to (required)
     #[arg(short = 't', long, default_value = "", hide_default_value = true)]
     pub topic: String,
@@ -217,6 +221,7 @@ fn read_line(r: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool> {
 fn build_record(line: &[u8], a: &ProduceArgs, headers: &[(String, Bytes)]) -> ProduceRecord {
     let mut rec = ProduceRecord {
         topic: a.topic.clone(),
+        timestamp_ms: a.timestamp_ms,
         partition: (a.partition >= 0).then_some(a.partition),
         headers: headers.to_vec(),
         ..Default::default()
@@ -259,6 +264,7 @@ mod tests {
 
     fn args(include_key: bool, sep: &str) -> ProduceArgs {
         ProduceArgs {
+            timestamp_ms: None,
             topic: "t".into(),
             include_key,
             key_separator: sep.into(),

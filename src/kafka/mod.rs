@@ -1,8 +1,8 @@
 //! A small, pure-Rust Kafka client built on the `kafka-protocol` wire types.
 //!
-//! It covers exactly what kafko needs: metadata, fetch/produce, list offsets,
-//! topic admin, consumer groups (classic protocol, range assignor), TLS via
-//! rustls and SASL PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512.
+//! Classic consumer groups with range assignment, explicit offset management,
+//! admin, produce and fetch. The default build uses rustls. Optional features
+//! add system OpenSSL, OIDC client credentials and Kerberos.
 
 pub mod admin;
 pub mod auth;
@@ -27,8 +27,15 @@ pub struct AuthOptions {
     pub tls_ca_file: String,
     pub tls_cert_file: String,
     pub tls_key_file: String,
+    pub tls_openssl: bool,
+    pub tls_fips: bool,
+    pub oauth_token_file: String,
+    pub oauth_token_url: String,
+    pub oauth_scope: String,
+    pub oauth_ca_file: String,
+    pub kerberos_service: String,
     pub tls_insecure: bool,
-    /// PLAIN | SCRAM-SHA-256 | SCRAM-SHA-512
+    /// PLAIN | SCRAM-SHA-256 | SCRAM-SHA-512 | OAUTHBEARER | GSSAPI
     pub sasl_mechanism: String,
     pub sasl_username: String,
     pub sasl_password: String,

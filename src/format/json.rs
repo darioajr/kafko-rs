@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 
 use super::{Formatter, Options};
 use crate::kafka::Record;
@@ -63,27 +64,41 @@ pub fn write_envelope(
     s.push_str(",\"value\":");
     s.push_str(value_json);
     if opts.headers && !r.headers.is_empty() {
-        // Sorted keys, last duplicate wins (Go map semantics).
-        let hdrs: BTreeMap<&str, String> = r
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str(),
-                    String::from_utf8_lossy(v.as_deref().unwrap_or_default()).into_owned(),
-                )
-            })
-            .collect();
+        // Keep the original scalar shape for unique UTF-8 headers. When
+        // grouping would lose order or bytes, also emit an exact ordered list.
+        let mut grouped: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
+        let mut exact = false;
+        for (k, v) in &r.headers {
+            let values = grouped.entry(k).or_default();
+            let value = v.as_deref().and_then(|v| std::str::from_utf8(v).ok());
+            exact |= !values.is_empty() || (v.is_some() && value.is_none());
+            values.push(value);
+        }
         s.push_str(",\"headers\":{");
-        for (i, (k, v)) in hdrs.iter().enumerate() {
+        for (i, (k, vs)) in grouped.iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
             s.push_str(&json_string(k));
             s.push(':');
-            s.push_str(&json_string(v));
+            if vs.len() == 1 {
+                s.push_str(&serde_json::to_string(&vs[0])?);
+            } else {
+                s.push_str(&serde_json::to_string(vs)?);
+            }
         }
         s.push('}');
+        if exact {
+            s.push_str(",\"header_entries\":[");
+            for (i, (key, value)) in r.headers.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let encoded = value.as_deref().map(|v| B64.encode(v));
+                s.push_str(&serde_json::json!({"key":key,"value_base64":encoded}).to_string());
+            }
+            s.push(']');
+        }
     }
     s.push('}');
 

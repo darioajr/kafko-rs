@@ -73,6 +73,8 @@ pub struct ProducerOptions {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProduceRecord {
+    /// Unix milliseconds. None selects the current time, Some(0) is the epoch.
+    pub timestamp_ms: Option<i64>,
     pub topic: String,
     /// Explicit partition; `None` hashes the key (murmur2) or, for unkeyed
     /// records, uses a sticky partition that changes with every batch.
@@ -112,7 +114,7 @@ struct Route {
 /// Per-partition accumulator.
 #[derive(Default)]
 struct PartState {
-    open: Vec<kafka_protocol::records::Record>,
+    open: Vec<super::Record>,
     open_bytes: usize,
     open_since: Option<Instant>,
     sealed: VecDeque<Sealed>,
@@ -228,7 +230,10 @@ impl Producer {
         let route = &self.routes[&rec.topic];
         let partition = pick_partition(&mut self.sticky, route, &rec)?;
         let size = estimate_size(&rec);
-        let timestamp = now_ms();
+        let timestamp = rec.timestamp_ms.unwrap_or_else(now_ms);
+        if timestamp < 0 {
+            bail!("timestamp must be non-negative");
+        }
 
         if !self.parts.contains_key(&rec.topic) {
             self.parts.insert(rec.topic.clone(), BTreeMap::new());
@@ -787,6 +792,7 @@ mod tests {
             key: key.map(|k| Bytes::from_static(k.as_bytes())),
             value: Some(Bytes::from_static(b"v")),
             headers: vec![],
+            timestamp_ms: None,
         }
     }
 

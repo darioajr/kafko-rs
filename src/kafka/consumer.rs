@@ -52,6 +52,8 @@ const OFFSET_NOT_AVAILABLE: i16 = 78;
 pub struct ConsumeOptions {
     pub topics: Vec<String>,
     pub group: Option<String>,
+    /// Commit offsets explicitly stored by the caller before the next poll and on close.
+    pub auto_commit: bool,
     pub from_beginning: bool,
     pub partition: Option<i32>,
     pub offset: Option<i64>,
@@ -62,6 +64,10 @@ pub struct Consumer {
     opts: ConsumeOptions,
     reset: i64,
     group: Option<GroupMember>,
+    /// Only acknowledged records are eligible for commit.
+    pending: BTreeMap<TopicPartitionKey, i64>,
+    /// Earliest fetched offset in the current poll, for store_offset validation.
+    fetched: HashMap<TopicPartitionKey, i64>,
     /// Assigned partitions and their next fetch offset (None = to resolve).
     positions: BTreeMap<TopicPartitionKey, Option<i64>>,
     leaders: HashMap<TopicPartitionKey, i32>,
@@ -78,6 +84,11 @@ impl Consumer {
         }
         if opts.offset.is_some() && opts.partition.is_none() {
             bail!("--offset requires --partition");
+        }
+        if opts.auto_commit
+            && (opts.group.as_deref().is_none_or(str::is_empty) || opts.partition.is_some())
+        {
+            bail!("auto commit requires a group without a pinned partition");
         }
         let client = Arc::new(Client::new(client_opts)?);
         let md = client.metadata(Some(&opts.topics)).await?;
@@ -110,6 +121,8 @@ impl Consumer {
             opts,
             reset,
             group,
+            pending: BTreeMap::new(),
+            fetched: HashMap::new(),
             positions,
             leaders: HashMap::new(),
             last_metadata: None,
@@ -131,6 +144,16 @@ impl Consumer {
     /// of allocating and growing a new vector every cycle, which the system
     /// allocator may not hand back promptly.
     pub async fn poll_into(&mut self, events: &mut Vec<Event>) {
+        self.fetched.clear();
+        if self.opts.auto_commit
+            && !self.pending.is_empty()
+            && self.group.as_ref().is_some_and(|g| !g.needs_join())
+            && let Err(e) = self.commit().await
+        {
+            events.push(Event::Error(e.context("auto commit")));
+            tokio::time::sleep(ERROR_BACKOFF).await;
+            return;
+        }
         if let Err(e) = self.prepare(events).await {
             events.push(Event::Error(e));
             tokio::time::sleep(ERROR_BACKOFF).await;
@@ -186,6 +209,13 @@ impl Consumer {
         if let Some(group) = self.group.as_mut()
             && group.heartbeat_if_due(&self.client).await?
         {
+            // A previous generation cannot authorize writes after a rebalance.
+            if !self.pending.is_empty() {
+                self.pending.clear();
+                events.push(Event::Error(anyhow!(
+                    "rebalance discarded uncommitted offsets"
+                )));
+            }
             let assigned = group.join(&self.client).await?;
             let fresh: Vec<TopicPartitionKey> = assigned
                 .iter()
@@ -195,7 +225,13 @@ impl Consumer {
             let committed = if fresh.is_empty() {
                 HashMap::new()
             } else {
-                group.committed_offsets(&self.client, &fresh).await?
+                match group.committed_offsets(&self.client, &fresh).await {
+                    Ok(offsets) => offsets,
+                    Err(e) => {
+                        group.leave(&self.client).await;
+                        return Err(e);
+                    }
+                }
             };
             let keep: BTreeSet<&TopicPartitionKey> = assigned.iter().collect();
             self.positions.retain(|tp, _| keep.contains(tp));
@@ -273,31 +309,7 @@ impl Consumer {
             for (t, p) in &tps {
                 topics.entry(t.as_str()).or_default().push(*p);
             }
-            let resp: ListOffsetsResponse = self
-                .client
-                .call(Target::Node(leader), |_| {
-                    Ok(ListOffsetsRequest::default()
-                        .with_replica_id(BrokerId(-1))
-                        .with_topics(
-                            topics
-                                .iter()
-                                .map(|(t, ps)| {
-                                    ListOffsetsTopic::default()
-                                        .with_name(TopicName(StrBytes::from_string(t.to_string())))
-                                        .with_partitions(
-                                            ps.iter()
-                                                .map(|p| {
-                                                    ListOffsetsPartition::default()
-                                                        .with_partition_index(*p)
-                                                        .with_timestamp(reset)
-                                                })
-                                                .collect(),
-                                        )
-                                })
-                                .collect(),
-                        ))
-                })
-                .await?;
+            let resp = list_offsets(&self.client, leader, &topics, reset).await?;
             for t in resp.topics {
                 for p in t.partitions {
                     let tp = (t.name.0.to_string(), p.partition_index);
@@ -386,6 +398,9 @@ impl Consumer {
                             && *slot == Some(fetch_offset)
                         {
                             *slot = Some(next);
+                            if self.group.is_some() && events.len() > start {
+                                self.fetched.insert(tp, fetch_offset);
+                            }
                         }
                     }
                     Err(e) => {
@@ -398,12 +413,96 @@ impl Consumer {
         }
     }
 
-    /// Leaves the consumer group, if any.
-    pub async fn close(&mut self) {
+    /// Mark a processed record and all earlier records on its partition.
+    /// Call before polling again. Fetching alone never advances committed offsets.
+    pub fn store_offset(&mut self, record: &Record) -> Result<()> {
+        if self.group.as_ref().is_none_or(|g| g.needs_join()) {
+            bail!("offsets require an active consumer group")
+        }
+        let tp = (record.topic.clone(), record.partition);
+        if record.offset < 0
+            || self
+                .fetched
+                .get(&tp)
+                .is_none_or(|first| record.offset < *first)
+            || self
+                .positions
+                .get(&tp)
+                .copied()
+                .flatten()
+                .is_none_or(|next| record.offset >= next)
+        {
+            bail!("record is outside the fetched assignment");
+        }
+        let next = record.offset + 1;
+        self.pending
+            .entry(tp)
+            .and_modify(|v| *v = (*v).max(next))
+            .or_insert(next);
+        Ok(())
+    }
+
+    /// Synchronously commit stored offsets. On failure callers can retry while still assigned.
+    pub async fn commit(&mut self) -> Result<()> {
+        let Some(group) = self.group.as_mut() else {
+            bail!("commit requires a consumer group")
+        };
+        if !self.pending.is_empty() {
+            group.commit(&self.client, &self.pending).await?;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    /// Commit acknowledged records if requested, then leave even if the commit failed.
+    pub async fn close(&mut self) -> Result<()> {
+        let result = if self.opts.auto_commit {
+            self.commit().await
+        } else {
+            Ok(())
+        };
         if let Some(g) = self.group.as_mut() {
             g.leave(&self.client).await;
         }
+        self.pending.clear();
+        self.fetched.clear();
+        if self.group.is_some() {
+            self.positions.clear();
+        }
+        result
     }
+}
+
+pub(crate) async fn list_offsets(
+    client: &Client,
+    leader: i32,
+    topics: &BTreeMap<&str, Vec<i32>>,
+    reset: i64,
+) -> Result<ListOffsetsResponse> {
+    client
+        .call(Target::Node(leader), |_| {
+            Ok(ListOffsetsRequest::default()
+                .with_replica_id(BrokerId(-1))
+                .with_topics(
+                    topics
+                        .iter()
+                        .map(|(t, ps)| {
+                            ListOffsetsTopic::default()
+                                .with_name(TopicName(StrBytes::from_string(t.to_string())))
+                                .with_partitions(
+                                    ps.iter()
+                                        .map(|p| {
+                                            ListOffsetsPartition::default()
+                                                .with_partition_index(*p)
+                                                .with_timestamp(reset)
+                                        })
+                                        .collect(),
+                                )
+                        })
+                        .collect(),
+                ))
+        })
+        .await
 }
 
 async fn fetch(

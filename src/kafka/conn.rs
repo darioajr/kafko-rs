@@ -13,13 +13,13 @@ use kafka_protocol::messages::{
     SaslAuthenticateRequest, SaslHandshakeRequest,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
-use rustls::ClientConfig;
+
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use super::auth::SaslConfig;
+use super::auth::{Mechanism, SaslConfig, Tls};
 
 /// Largest response frame accepted (fetches are capped well below this).
 const MAX_FRAME: usize = 256 * 1024 * 1024;
@@ -38,6 +38,7 @@ fn client_max_version(key: i16) -> i16 {
         Ok(ApiKey::Fetch) => 12,
         Ok(ApiKey::ListOffsets) => 7,
         Ok(ApiKey::Metadata) => 12,
+        Ok(ApiKey::OffsetCommit) => 8,
         Ok(ApiKey::OffsetFetch) => 7,
         Ok(ApiKey::FindCoordinator) => 3,
         Ok(ApiKey::JoinGroup) => 7,
@@ -65,15 +66,15 @@ fn api_name(key: i16) -> String {
 #[derive(Clone)]
 pub struct Connector {
     client_id: StrBytes,
-    tls: Option<TlsConnector>,
+    tls: Option<Tls>,
     sasl: Option<Arc<SaslConfig>>,
 }
 
 impl Connector {
-    pub fn new(client_id: &str, tls: Option<Arc<ClientConfig>>, sasl: Option<SaslConfig>) -> Self {
+    pub fn new(client_id: &str, tls: Option<Tls>, sasl: Option<SaslConfig>) -> Self {
         Connector {
             client_id: StrBytes::from_string(client_id.to_string()),
-            tls: tls.map(TlsConnector::from),
+            tls,
             sasl: sasl.map(Arc::new),
         }
     }
@@ -95,7 +96,18 @@ impl Connector {
 
         let stream: Box<dyn Transport> = match &self.tls {
             None => Box::new(tcp),
-            Some(tls) => {
+            #[cfg(feature = "openssl-tls")]
+            Some(Tls::OpenSsl(tls)) => {
+                let ssl = tls.configure()?.into_ssl(&host)?;
+                let mut stream = tokio_openssl::SslStream::new(ssl, tcp)?;
+                std::pin::Pin::new(&mut stream)
+                    .connect()
+                    .await
+                    .context("OpenSSL handshake")?;
+                Box::new(stream)
+            }
+            Some(Tls::Rustls(cfg)) => {
+                let tls = TlsConnector::from(cfg.clone());
                 let name = ServerName::try_from(host.clone())
                     .map_err(|e| anyhow!("invalid TLS server name {host:?}: {e}"))?;
                 Box::new(tls.connect(name, tcp).await.context("tls handshake")?)
@@ -108,16 +120,17 @@ impl Connector {
             client_id: self.client_id.clone(),
             versions: HashMap::new(),
             poisoned: false,
+            renew_at: None,
         };
         conn.negotiate_versions().await?;
         if let Some(sasl) = &self.sasl {
-            conn.authenticate(sasl).await.context("sasl")?;
+            conn.authenticate(sasl, &host).await.context("sasl")?;
         }
         Ok(conn)
     }
 }
 
-/// Splits "host:port" (or "[v6]:port"); a missing port defaults to 9092.
+/// Splits `host:port` or `[v6]:port`. A missing port defaults to 9092.
 pub fn split_host_port(addr: &str) -> Result<(String, u16)> {
     let addr = addr.trim();
     if addr.is_empty() {
@@ -155,11 +168,15 @@ pub struct BrokerConn {
     /// Set while a request is in flight. A future cancelled mid-request
     /// leaves the stream unusable, and the client then redials.
     poisoned: bool,
+    renew_at: Option<std::time::Instant>,
 }
 
 impl BrokerConn {
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+            || self
+                .renew_at
+                .is_some_and(|t| std::time::Instant::now() >= t)
     }
 
     /// Picks the highest version both sides support for request type `R`.
@@ -269,7 +286,7 @@ impl BrokerConn {
         Ok(())
     }
 
-    async fn authenticate(&mut self, cfg: &SaslConfig) -> Result<()> {
+    async fn authenticate(&mut self, cfg: &SaslConfig, host: &str) -> Result<()> {
         let v = self.version::<SaslHandshakeRequest>()?;
         if v < 1 {
             bail!("broker only supports SASL handshake v0, which kafko does not implement");
@@ -297,9 +314,22 @@ impl BrokerConn {
         }
 
         let av = self.version::<SaslAuthenticateRequest>()?;
-        let mut session = cfg.session()?;
+        let mut session = cfg.session(host).await?;
         let mut challenge: Option<Bytes> = None;
-        while let Some(msg) = session.step(challenge.as_deref())? {
+        for _ in 0..16 {
+            // GSSAPI may block on a KDC. Keep that off the async worker.
+            let next = if cfg.mechanism == Mechanism::Gssapi {
+                let (returned, result) = tokio::task::spawn_blocking(move || {
+                    let result = session.step(challenge.as_deref());
+                    (session, result)
+                })
+                .await?;
+                session = returned;
+                result?
+            } else {
+                session.step(challenge.as_deref())?
+            };
+            let Some(msg) = next else { return Ok(()) };
             let resp = self
                 .send(
                     &SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from(msg)),
@@ -314,9 +344,15 @@ impl BrokerConn {
                     .unwrap_or_else(|| error_text(resp.error_code));
                 bail!("authentication failed: {detail}");
             }
+            if resp.session_lifetime_ms > 0 {
+                // Reconnect before the broker expires this authenticated session.
+                let ms = resp.session_lifetime_ms as u64;
+                self.renew_at =
+                    std::time::Instant::now().checked_add(Duration::from_millis(ms - ms / 10));
+            }
             challenge = Some(resp.auth_bytes);
         }
-        Ok(())
+        bail!("too many SASL challenges")
     }
 }
 
